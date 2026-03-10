@@ -1,6 +1,6 @@
 // Tencent is pleased to support the open source community by making UnLua available.
 // 
-// Copyright (C) 2019 THL A29 Limited, a Tencent company. All rights reserved.
+// Copyright (C) 2019 Tencent. All rights reserved.
 //
 // Licensed under the MIT License (the "License"); 
 // you may not use this file except in compliance with the License. You may obtain a copy of the License at
@@ -15,6 +15,7 @@
 #pragma once
 
 #include "UnLua.h"
+#include "Binding.h"
 
 namespace UnLua
 {
@@ -110,7 +111,7 @@ namespace UnLua
         virtual void Register(lua_State *L) override
         {
             // make sure the meta table is on the top of the stack
-            lua_pushstring(L, TCHAR_TO_ANSI(*Name));
+            lua_pushstring(L, TCHAR_TO_UTF8(*Name));
             lua_pushcfunction(L, Func);
             lua_rawset(L, -3);
         }
@@ -168,10 +169,7 @@ namespace UnLua
     private:
         FString Name;
         TFunction<RetType(ClassType*, ArgType...)> Func;
-
-#if WITH_EDITOR
         FString ClassName;
-#endif
     };
 
     /**
@@ -191,35 +189,30 @@ namespace UnLua
 #endif
 
     private:
-#if WITH_EDITOR
         FString ClassName;
-#endif
     };
 
 
     /**
      * Exported property
      */
-    struct FExportedProperty : public IExportedProperty
+    struct FExportedProperty : public IExportedProperty, public TSharedFromThis<FExportedProperty>
     {
         virtual void Register(lua_State *L) override
         {
             // make sure the meta table is on the top of the stack
-            lua_pushstring(L, TCHAR_TO_ANSI(*Name));
-            lua_pushlightuserdata(L, this);
+            lua_pushstring(L, TCHAR_TO_UTF8(*Name));
+            const auto Userdata = NewSmartPointer(L, sizeof(TSharedPtr<FExportedProperty>), "TSharedPtr");
+            new(Userdata) TSharedPtr<FExportedProperty>(this->AsShared());
             lua_rawset(L, -3);
         }
 
-#if WITH_EDITOR
         virtual FString GetName() const override { return Name; }
-#endif
 
     protected:
         FExportedProperty(const FString &InName, uint32 InOffset)
             : Name(InName), Offset(InOffset)
         {}
-
-        virtual ~FExportedProperty() {}
 
         FString Name;
         uint32 Offset;
@@ -231,17 +224,28 @@ namespace UnLua
             : FExportedProperty(InName, InOffset), Mask(InMask)
         {}
 
-        virtual void Read(lua_State *L, const void *ContainerPtr, bool bCreateCopy) const override
+        virtual void ReadValue_InContainer(lua_State *L, const void *ContainerPtr, bool bCreateCopy) const override
         {
-            bool V = !!(*((uint8*)ContainerPtr + Offset) & Mask);
+            ReadValue(L, (uint8*)ContainerPtr + Offset, bCreateCopy);
+        }
+
+        virtual void ReadValue(lua_State *L, const void *ValuePtr, bool bCreateCopy) const override
+        {
+            bool V = !!(*((uint8*)ValuePtr) & Mask);
             UnLua::Push(L, V);
         }
 
-        virtual void Write(lua_State *L, void *ContainerPtr, int32 IndexInStack) const override
+        virtual bool WriteValue_InContainer(lua_State *L, void *ContainerPtr, int32 IndexInStack, bool bCreateCopy) const override
+        {
+            return WriteValue(L, (uint8*)ContainerPtr + Offset, IndexInStack, bCreateCopy);
+        }
+
+        virtual bool WriteValue(lua_State *L, void *ValuePtr, int32 IndexInStack, bool bCreateCopy) const override
         {
             bool V = UnLua::Get(L, IndexInStack, TType<bool>());
-            uint8 *ValuePtr = (uint8*)ContainerPtr + Offset;
-            *ValuePtr = ((*ValuePtr) & ~Mask) | (V ? Mask : 0);
+            uint8 *ValuePtrToWrite = (uint8*)ValuePtr;
+            *ValuePtrToWrite = ((*ValuePtrToWrite) & ~Mask) | (V ? Mask : 0);
+            return false;
         }
 
 #if WITH_EDITOR
@@ -260,8 +264,10 @@ namespace UnLua
     {
         TExportedProperty(const FString &InName, uint32 InOffset);
 
-        virtual void Read(lua_State *L, const void *ContainerPtr, bool bCreateCopy) const override;
-        virtual void Write(lua_State *L, void *ContainerPtr, int32 IndexInStack) const override;
+        virtual void ReadValue_InContainer(lua_State *L, const void *ContainerPtr, bool bCreateCopy) const override;
+        virtual void ReadValue(lua_State *L, const void *ValuePtr, bool bCreateCopy) const override;
+        virtual bool WriteValue_InContainer(lua_State *L, void *ContainerPtr, int32 IndexInStack, bool bCreateCopy) const override;
+        virtual bool WriteValue(lua_State *L, void *ValuePtr, int32 IndexInStack, bool bCreateCopy) const override;
 
 #if WITH_EDITOR
         virtual void GenerateIntelliSense(FString &Buffer) const override;
@@ -269,12 +275,42 @@ namespace UnLua
     };
 
     template <typename T>
+    struct TExportedStaticProperty : public FExportedProperty
+    {
+    public:
+        TExportedStaticProperty(const FString &InName, T* Value);
+
+        virtual void Register(lua_State *L) override
+        {
+            // make sure the meta table is on the top of the stack
+            lua_pushstring(L, TCHAR_TO_UTF8(*Name));
+            UnLua::Push<T>(L, Value);
+            lua_rawset(L, -3);
+        }
+
+        virtual void ReadValue_InContainer(lua_State *L, const void *ContainerPtr, bool bCreateCopy) const override {}
+
+        virtual void ReadValue(lua_State* L, const void* ValuePtr, bool bCreateCopy) const override {}
+
+        virtual bool WriteValue_InContainer(lua_State *L, void *ContainerPtr, int32 IndexInStack, bool bCreateCopy) const override { return false; }
+
+        virtual bool WriteValue(lua_State* L, void* ValuePtr, int32 IndexInStack, bool bCreateCopy) const override { return false; }
+
+#if WITH_EDITOR
+        virtual void GenerateIntelliSense(FString &Buffer) const override;
+#endif
+
+    private:
+        T* Value;
+    };
+    
+    template <typename T>
     struct TExportedArrayProperty : public FExportedProperty
     {
         TExportedArrayProperty(const FString &InName, uint32 InOffset, int32 InArrayDim);
 
-        virtual void Read(lua_State *L, const void *ContainerPtr, bool bCreateCopy) const override;
-        virtual void Write(lua_State *L, void *ContainerPtr, int32 IndexInStack) const override;
+        virtual void ReadValue_InContainer(lua_State *L, const void *ContainerPtr, bool bCreateCopy) const override;
+        virtual bool WriteValue_InContainer(lua_State *L, void *ContainerPtr, int32 IndexInStack, bool bCreateCopy = true) const override;
 
 #if WITH_EDITOR
         virtual void GenerateIntelliSense(FString &Buffer) const override;
@@ -292,12 +328,18 @@ namespace UnLua
     struct TExportedClassBase : public IExportedClass
     {
         TExportedClassBase(const char *InName, const char *InSuperClassName = nullptr);
-        virtual ~TExportedClassBase();
 
         virtual void Register(lua_State *L) override;
         virtual void AddLib(const luaL_Reg *InLib) override;
         virtual bool IsReflected() const override { return bIsReflected; }
-        virtual FName GetName() const override { return ClassFName; }
+        virtual FString GetName() const override { return Name; }
+        virtual FString GetSuperClassName() const override { return SuperClassName; }
+        virtual void GetProperties(TArray<TSharedPtr<IExportedProperty>>& InArray) const override { InArray.Append(Properties); }
+        virtual void GetFunctions(TArray<IExportedFunction*>& InArray) const override
+        {
+            InArray.Append(Functions);
+            InArray.Append(GlueFunctions);
+        }
 
 #if WITH_EDITOR
         virtual void GenerateIntelliSense(FString &Buffer) const override;
@@ -311,9 +353,8 @@ namespace UnLua
 
     protected:
         FString Name;
-        FName ClassFName;
-        FName SuperClassName;
-        TArray<IExportedProperty*> Properties;
+        FString SuperClassName;
+        TArray<TSharedPtr<IExportedProperty>> Properties;
         TArray<IExportedFunction*> Functions;
         TArray<IExportedFunction*> GlueFunctions;
     };
@@ -329,6 +370,7 @@ namespace UnLua
 
         template <typename T> void AddProperty(const FString &InName, T ClassType::*Property);
         template <typename T, int32 N> void AddProperty(const FString &InName, T (ClassType::*Property)[N]);
+        template <typename T> void AddStaticProperty(const FString &InName, T *Property);
 
         template <typename RetType, typename... ArgType> void AddFunction(const FString &InName, RetType(ClassType::*InFunc)(ArgType...));
         template <typename RetType, typename... ArgType> void AddFunction(const FString &InName, RetType(ClassType::*InFunc)(ArgType...) const);
@@ -378,6 +420,21 @@ namespace UnLua
     };
 
 } // namespace UnLua
+
+/**
+ * Macros to add type interfaces
+ */
+#define ADD_TYPE_INTERFACE(Type) \
+ADD_NAMED_TYPE_INTERFACE(Type, Type)
+
+#define ADD_NAMED_TYPE_INTERFACE(Name, Type) \
+static struct FTypeInterface##Name \
+{ \
+FTypeInterface##Name() \
+{ \
+UnLua::AddType(#Name, UnLua::GetTypeInterface<Type>()); \
+} \
+} TypeInterface##Name;
 
 /**
  * Export a class
@@ -445,6 +502,9 @@ namespace UnLua
 
 #define ADD_PROPERTY(Property) \
             Class->AddProperty(#Property, &ClassType::Property);
+
+#define ADD_STATIC_PROPERTY(Property) \
+            Class->AddStaticProperty(#Property, &ClassType::Property);
 
 #define ADD_BITFIELD_BOOL_PROPERTY(Property) \
             { \
@@ -535,6 +595,16 @@ namespace UnLua
     { \
         typedef Enum EnumType; \
         FExported##Enum(const FString &InName) \
+            : UnLua::FExportedEnum(InName) \
+        { \
+            UnLua::ExportEnum(this);
+
+#define BEGIN_EXPORT_ENUM_EX(Enum, Name) \
+    DEFINE_NAMED_TYPE(#Name, Enum) \
+    static struct FExported##Name : public UnLua::FExportedEnum \
+    { \
+        typedef Enum EnumType; \
+        FExported##Name(const FString &InName) \
             : UnLua::FExportedEnum(InName) \
         { \
             UnLua::ExportEnum(this);

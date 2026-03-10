@@ -1,6 +1,6 @@
 // Tencent is pleased to support the open source community by making UnLua available.
 // 
-// Copyright (C) 2019 THL A29 Limited, a Tencent company. All rights reserved.
+// Copyright (C) 2019 Tencent. All rights reserved.
 //
 // Licensed under the MIT License (the "License"); 
 // you may not use this file except in compliance with the License. You may obtain a copy of the License at
@@ -15,6 +15,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "LuaEnv.h"
 
 struct lua_State;
 
@@ -30,7 +31,7 @@ public:
     DECLARE_MULTICAST_DELEGATE_OneParam(FOnObjectUnbinded, UObjectBaseUtility*);
 
     DECLARE_DELEGATE_RetVal_OneParam(int32, FGenericLuaDelegate, lua_State*);
-    DECLARE_DELEGATE_RetVal_TwoParams(bool, FLuaFileLoader, const FString&, TArray<uint8>&);
+    DECLARE_DELEGATE_RetVal_FourParams(bool, FCustomLuaFileLoader, UnLua::FLuaEnv&, const FString&, TArray<uint8>&, FString&);
 
     static FOnLuaStateCreated OnLuaStateCreated;
     static FOnLuaContextInitialized OnLuaContextInitialized;
@@ -45,5 +46,5 @@ public:
     static FGenericLuaDelegate ReportLuaCallError;
     static FGenericLuaDelegate ConfigureLuaGC;
     
-    static FLuaFileLoader LoadLuaFile;
+    static FCustomLuaFileLoader CustomLoadLuaFile;
 };

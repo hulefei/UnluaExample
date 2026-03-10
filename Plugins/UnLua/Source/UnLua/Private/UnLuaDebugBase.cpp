@@ -1,6 +1,6 @@
 // Tencent is pleased to support the open source community by making UnLua available.
 // 
-// Copyright (C) 2019 THL A29 Limited, a Tencent company. All rights reserved.
+// Copyright (C) 2019 Tencent. All rights reserved.
 //
 // Licensed under the MIT License (the "License"); 
 // you may not use this file except in compliance with the License. You may obtain a copy of the License at
@@ -12,6 +12,7 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. 
 // See the License for the specific language governing permissions and limitations under the License.
 
+#include "UnLuaCompatibility.h"
 #include "UnLuaDebugBase.h"
 #include "Containers/LuaSet.h"
 #include "Containers/LuaMap.h"
@@ -226,7 +227,7 @@ namespace UnLua
         if (ClassNamePtr)
         {
             FString ClassName(ClassNamePtr);
-            UStruct *Struct = FindObject<UStruct>(ANY_PACKAGE, *ClassName + 1);
+            UStruct *Struct = FindFirstObject<UStruct>(*ClassName + 1);
             if (Struct)
             {
                 // the userdata is a struct instance
@@ -484,7 +485,11 @@ namespace UnLua
                     // UClass
                     FClassProperty *ClassProperty = (FClassProperty*)ObjectProperty;
                     UClass *Class = Cast<UClass>(ObjectProperty->GetPropertyValue(ValuePtr));
+#if UE_VERSION_OLDER_THAN(5, 3, 0)
                     UClass *MetaClass = Class ? Class : ClassProperty->MetaClass;
+#else
+                    UClass *MetaClass = Class ? Class : ClassProperty->MetaClass.Get();
+#endif
                     if (MetaClass == UClass::StaticClass())
                     {
                         ReadableValue = FString::Printf(TEXT("UClass*: 0x%p"), Class);
@@ -498,7 +503,11 @@ namespace UnLua
                 {
                     // UObject
                     UObject *Object = ObjectProperty->GetPropertyValue(ValuePtr);
+#if UE_VERSION_OLDER_THAN(5, 3, 0)
                     UClass *Class = Object ? Object->GetClass() : ObjectProperty->PropertyClass;
+#else
+                    UClass *Class = Object ? Object->GetClass() : ObjectProperty->PropertyClass.Get();
+#endif
                     ReadableValue = FString::Printf(TEXT("%s%s* (%s): 0x%p"), Class->GetPrefixCPP(), *Class->GetName(), Object ? *Object->GetName() : TEXT(""), Object);
                     BuildFromUStruct(Class, Object, Object);
                 }
@@ -632,7 +641,7 @@ namespace UnLua
             }
             LocalVariables.AddDefaulted();
             FLuaVariable &Variable = LocalVariables.Top();
-            Variable.Key = ANSI_TO_TCHAR(VarName);
+            Variable.Key = UTF8_TO_TCHAR(VarName);
             Variable.Value.Depth = 0;
             Variable.Value.Build(L, -1, Level);
             lua_pop(L, 1);
@@ -650,7 +659,7 @@ namespace UnLua
                 }
                 Upvalues.AddDefaulted();
                 FLuaVariable &Upvalue = Upvalues.Top();
-                Upvalue.Key = ANSI_TO_TCHAR(UpvalueName);
+                Upvalue.Key = UTF8_TO_TCHAR(UpvalueName);
                 Upvalue.Value.Depth = 0;
                 Upvalue.Value.Build(L, -1, Level);
                 lua_pop(L, 1);
@@ -664,7 +673,7 @@ namespace UnLua
     {
         if (!L)
         {
-            return TEXT("Lua state is not created!!!");
+            return FString();
         }
 
         int32 Depth = 0;
@@ -673,7 +682,7 @@ namespace UnLua
         while (lua_getstack(L, Depth++, &ar))
         {
             lua_getinfo(L, "nSl", &ar);
-            FString DisplayInfo = FString::Printf(TEXT("Source : %s, name : %s, Line : %d \n"), ANSI_TO_TCHAR(ar.source), ANSI_TO_TCHAR(ar.name), ar.currentline);
+            FString DisplayInfo = FString::Printf(TEXT("Source : %s, name : %s, Line : %d \n"), UTF8_TO_TCHAR(ar.source), UTF8_TO_TCHAR(ar.name), ar.currentline);
             CallStack += DisplayInfo;
         }
 
@@ -712,4 +721,13 @@ namespace UnLua
         return CallStack;
     }
 
-} // namespace UnLua
+    void PrintCallStack(lua_State* L)
+    {
+        if (!L)
+            return;
+
+        luaL_traceback(L, L, "", 0);
+        UE_LOG(LogUnLua, Log, TEXT("%s"), UTF8_TO_TCHAR(lua_tostring(L,-1)));
+        lua_pop(L, 1);
+    }
+}

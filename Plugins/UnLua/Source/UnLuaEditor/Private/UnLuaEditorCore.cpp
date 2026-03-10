@@ -1,6 +1,6 @@
 // Tencent is pleased to support the open source community by making UnLua available.
 // 
-// Copyright (C) 2019 THL A29 Limited, a Tencent company. All rights reserved.
+// Copyright (C) 2019 Tencent. All rights reserved.
 //
 // Licensed under the MIT License (the "License"); 
 // you may not use this file except in compliance with the License. You may obtain a copy of the License at
@@ -12,65 +12,42 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. 
 // See the License for the specific language governing permissions and limitations under the License.
 
+#include "UnLuaEditorCore.h"
+#include "UnLuaInterface.h"
 #include "UnLuaPrivate.h"
-#include "Misc/FileHelper.h"
+#include "UnLuaSettings.h"
 #include "Engine/Blueprint.h"
 #include "Blueprint/UserWidget.h"
-#include "Animation/AnimInstance.h"
-#include "GameFramework/Actor.h"
-#include "Interfaces/IPluginManager.h"
 
-// create Lua template file for the selected blueprint
-bool CreateLuaTemplateFile(UBlueprint *Blueprint)
+ELuaBindingStatus GetBindingStatus(const UBlueprint* Blueprint)
 {
-    if (Blueprint)
-    {
-        UClass *Class = Blueprint->GeneratedClass;
-        FString ClassName = Class->GetName();
-        FString OuterPath = Class->GetPathName();
-        int32 LastIndex;
-        if (OuterPath.FindLastChar('/', LastIndex))
-        {
-            OuterPath = OuterPath.Left(LastIndex + 1);
-        }
-        OuterPath = OuterPath.RightChop(6);         // ignore "/Game/"
-        FString FileName = FString::Printf(TEXT("%s%s%s.lua"), *GLuaSrcFullPath, *OuterPath, *ClassName);
-        if (FPaths::FileExists(FileName))
-        {
-            UE_LOG(LogUnLua, Warning, TEXT("Lua file (%s) is already existed!"), *ClassName);
-            return false;
-        }
+    if (!Blueprint)
+        return ELuaBindingStatus::NotBound;
 
-        static FString ContentDir = IPluginManager::Get().FindPlugin(TEXT("UnLua"))->GetContentDir();
+    if (Blueprint->Status == EBlueprintStatus::BS_Dirty)
+        return ELuaBindingStatus::Unknown;
 
-        FString TemplateName;
-        if (Class->IsChildOf(AActor::StaticClass()))
-        {
-            // default BlueprintEvents for Actor
-            TemplateName = ContentDir + TEXT("/ActorTemplate.lua");
-        }
-        else if (Class->IsChildOf(UUserWidget::StaticClass()))
-        {
-            // default BlueprintEvents for UserWidget (UMG)
-            TemplateName = ContentDir + TEXT("/UserWidgetTemplate.lua");
-        }
-        else if (Class->IsChildOf(UAnimInstance::StaticClass()))
-        {
-            // default BlueprintEvents for AnimInstance (animation blueprint)
-            TemplateName = ContentDir + TEXT("/AnimInstanceTemplate.lua");
-        }
-        else if (Class->IsChildOf(UActorComponent::StaticClass()))
-        {
-            // default BlueprintEvents for ActorComponent
-            TemplateName = ContentDir + TEXT("/ActorComponentTemplate.lua");
-        }
+    const auto Target = Blueprint->GeneratedClass;
 
-        FString Content;
-        FFileHelper::LoadFileToString(Content, *TemplateName);
-        Content = Content.Replace(TEXT("TemplateName"), *ClassName);
+    if (!IsValid(Target))
+        return ELuaBindingStatus::NotBound;
 
-        return FFileHelper::SaveStringToFile(Content, *FileName);
-    }
-    return false;
+    if (!Target->ImplementsInterface(UUnLuaInterface::StaticClass()))
+        return ELuaBindingStatus::NotBound;
+
+    const auto Settings = GetDefault<UUnLuaSettings>();
+    if (!Settings || !Settings->ModuleLocatorClass)
+        return ELuaBindingStatus::Unknown;
+
+    const auto ModuleLocator = Cast<ULuaModuleLocator>(Settings->ModuleLocatorClass->GetDefaultObject());
+    const auto ModuleName = ModuleLocator->Locate(Target);
+    if (ModuleName.IsEmpty())
+        return ELuaBindingStatus::Unknown;
+
+    const auto RelativePath = ModuleName.Replace(TEXT("."), TEXT("/")) + TEXT(".lua");
+    const auto FullPath = GLuaSrcFullPath + "/" + RelativePath;
+    if (!FPaths::FileExists(FullPath))
+        return ELuaBindingStatus::BoundButInvalid;
+
+    return ELuaBindingStatus::Bound;
 }
-

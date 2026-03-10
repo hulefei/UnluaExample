@@ -1,6 +1,6 @@
 // Tencent is pleased to support the open source community by making UnLua available.
 // 
-// Copyright (C) 2019 THL A29 Limited, a Tencent company. All rights reserved.
+// Copyright (C) 2019 Tencent. All rights reserved.
 //
 // Licensed under the MIT License (the "License"); 
 // you may not use this file except in compliance with the License. You may obtain a copy of the License at
@@ -12,35 +12,27 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. 
 // See the License for the specific language governing permissions and limitations under the License.
 
+#include "Engine/World.h"
+#include "LowLevel.h"
 #include "UnLuaEx.h"
-#include "UnLuaManager.h"
-#include "LuaContext.h"
 #include "LuaCore.h"
-#include "DelegateHelper.h"
-#include "UEObjectReferencer.h"
-#include "ReflectionUtils/ReflectionRegistry.h"
 
 /**
  * Load an object. for example: UObject.Load("/Game/Core/Blueprints/AI/BehaviorTree_Enemy.BehaviorTree_Enemy")
  * @see LoadObject(...)
  */
-int32 UObject_Load(lua_State *L)
+int32 UObject_Load(lua_State* L)
 {
     int32 NumParams = lua_gettop(L);
     if (NumParams != 1)
-    {
-        UE_LOG(LogUnLua, Log, TEXT("%s: Invalid parameters!"), ANSI_TO_TCHAR(__FUNCTION__));
-        return 0;
-    }
+        return luaL_error(L, "invalid parameters");
 
-    const char *ObjectName = lua_tostring(L, 1);
+    const char* ObjectName = lua_tostring(L, 1);
     if (!ObjectName)
-    {
-        UE_LOG(LogUnLua, Log, TEXT("%s: Invalid class name!"), ANSI_TO_TCHAR(__FUNCTION__));
-        return 0;
-    }
+        return luaL_error(L, "invalid class name");
 
-    FString ObjectPath(ObjectName);
+    FString ObjectPath = UTF8_TO_TCHAR(ObjectName);
+
     int32 Index = INDEX_NONE;
     ObjectPath.FindChar(TCHAR('.'), Index);
     if (Index == INDEX_NONE)
@@ -54,14 +46,14 @@ int32 UObject_Load(lua_State *L)
         }
     }
 
-    UObject *Object = LoadObject<UObject>(nullptr, *ObjectPath);
+    UObject* Object = LoadObject<UObject>(nullptr, *ObjectPath);
     if (Object)
     {
-        UEnum *Enum = Cast<UEnum>(Object);
+        UEnum* Enum = Cast<UEnum>(Object);
         if (Enum)
         {
-            RegisterEnum(L, Enum);
-            int32 Type = luaL_getmetatable(L, TCHAR_TO_ANSI(*Enum->GetName()));
+            const auto EnumDesc = UnLua::FLuaEnv::FindEnvChecked(L).GetEnumRegistry()->Register(Enum);
+            int32 Type = luaL_getmetatable(L, TCHAR_TO_UTF8(*EnumDesc->GetName()));
             check(Type == LUA_TTABLE);
         }
         else
@@ -71,7 +63,6 @@ int32 UObject_Load(lua_State *L)
     }
     else
     {
-        UE_LOG(LogUnLua, Log, TEXT("%s: Failed to load object %s!"), ANSI_TO_TCHAR(__FUNCTION__), ANSI_TO_TCHAR(ObjectName));
         lua_pushnil(L);
     }
 
@@ -81,23 +72,14 @@ int32 UObject_Load(lua_State *L)
 /**
  * Test validity of an object
  */
-static int32 UObject_IsValid(lua_State *L)
+static int32 UObject_IsValid(lua_State* L)
 {
-    int32 NumParams = lua_gettop(L);
+    const int32 NumParams = lua_gettop(L);
     if (NumParams != 1)
-    {
-        UE_LOG(LogUnLua, Log, TEXT("%s: Invalid parameters!"), ANSI_TO_TCHAR(__FUNCTION__));
-        return 0;
-    }
+        return luaL_error(L, "invalid parameters");
 
-    UObject *Object = UnLua::GetUObject(L, 1);
-    if (!Object)
-    {
-        UE_LOG(LogUnLua, Log, TEXT("%s: Invalid object!"), ANSI_TO_TCHAR(__FUNCTION__));
-        return 0;
-    }
-
-    bool bValid = ::IsValid(Object);
+    UObject* Object = UnLua::GetUObject(L, 1);
+    const bool bValid = UnLua::IsUObjectValid(Object) && IsValid(Object) && !Object->IsUnreachable();
     lua_pushboolean(L, bValid);
     return 1;
 }
@@ -105,47 +87,35 @@ static int32 UObject_IsValid(lua_State *L)
 /**
  * Get the name of an object (with no path information)
  */
-static int32 UObject_GetName(lua_State *L)
+static int32 UObject_GetName(lua_State* L)
 {
     int32 NumParams = lua_gettop(L);
     if (NumParams != 1)
-    {
-        UE_LOG(LogUnLua, Log, TEXT("%s: Invalid parameters!"), ANSI_TO_TCHAR(__FUNCTION__));
-        return 0;
-    }
+        return luaL_error(L, "invalid parameters");
 
-    UObject *Object = UnLua::GetUObject(L, 1);
+    UObject* Object = UnLua::GetUObject(L, 1);
     if (!Object)
-    {
-        UE_LOG(LogUnLua, Log, TEXT("%s: Invalid object!"), ANSI_TO_TCHAR(__FUNCTION__));
-        return 0;
-    }
+        return luaL_error(L, "invalid object");
 
     FString Name = Object->GetName();
-    lua_pushstring(L, TCHAR_TO_ANSI(*Name));
+    lua_pushstring(L, TCHAR_TO_UTF8(*Name));
     return 1;
 }
 
 /**
  * Get the UObject this object resides in
  */
-static int32 UObject_GetOuter(lua_State *L)
+static int32 UObject_GetOuter(lua_State* L)
 {
     int32 NumParams = lua_gettop(L);
     if (NumParams != 1)
-    {
-        UE_LOG(LogUnLua, Log, TEXT("%s: Invalid parameters!"), ANSI_TO_TCHAR(__FUNCTION__));
-        return 0;
-    }
+        return luaL_error(L, "invalid parameters");
 
-    UObject *Object = UnLua::GetUObject(L, 1);
+    UObject* Object = UnLua::GetUObject(L, 1);
     if (!Object)
-    {
-        UE_LOG(LogUnLua, Log, TEXT("%s: Invalid object!"), ANSI_TO_TCHAR(__FUNCTION__));
-        return 0;
-    }
+        return luaL_error(L, "invalid object");
 
-    UObject *Outer = Object->GetOuter();
+    UObject* Outer = Object->GetOuter();
     UnLua::PushUObject(L, Outer);
     return 1;
 }
@@ -153,18 +123,16 @@ static int32 UObject_GetOuter(lua_State *L)
 /**
  * Get the UClass that defines the fields of this object
  */
-static int32 UObject_GetClass(lua_State *L)
+static int32 UObject_GetClass(lua_State* L)
 {
-    UClass *Class = nullptr;
+    UClass* Class;
     int32 NumParams = lua_gettop(L);
     if (NumParams > 0)
     {
-        UObject *Object = UnLua::GetUObject(L, 1);
+        UObject* Object = UnLua::GetUObject(L, 1);
         if (!Object)
-        {
-            UE_LOG(LogUnLua, Log, TEXT("%s: Invalid object!"), ANSI_TO_TCHAR(__FUNCTION__));
-            return 0;
-        }
+            return luaL_error(L, "invalid object");
+
         Class = Object->GetClass();
     }
     else
@@ -178,161 +146,112 @@ static int32 UObject_GetClass(lua_State *L)
 /**
  * Get the UWorld this object is contained within
  */
-static int32 UObject_GetWorld(lua_State *L)
+static int32 UObject_GetWorld(lua_State* L)
 {
     int32 NumParams = lua_gettop(L);
     if (NumParams != 1)
-    {
-        UE_LOG(LogUnLua, Log, TEXT("%s: Invalid parameters!"), ANSI_TO_TCHAR(__FUNCTION__));
-        return 0;
-    }
+        return luaL_error(L, "invalid parameters");
 
-    UObject *Object = UnLua::GetUObject(L, 1);
+    UObject* Object = UnLua::GetUObject(L, 1);
     if (!Object)
-    {
-        UE_LOG(LogUnLua, Log, TEXT("%s: Invalid object!"), ANSI_TO_TCHAR(__FUNCTION__));
-        return 0;
-    }
+        return luaL_error(L, "invalid object");
 
-    class UWorld *World = Object->GetWorld();
-    UnLua::PushUObject(L, (UObject*)World, false);        // GWorld will be added to Root, so we don't collect it...
+    UWorld* World = Object->GetWorld();
+    UnLua::PushUObject(L, World);
     return 1;
 }
 
 /**
  * Test whether this object is of the specified type
  */
-static int32 UObject_IsA(lua_State *L)
+static int32 UObject_IsA(lua_State* L)
 {
     int32 NumParams = lua_gettop(L);
     if (NumParams != 2)
-    {
-        UE_LOG(LogUnLua, Log, TEXT("%s: Invalid parameters!"), ANSI_TO_TCHAR(__FUNCTION__));
-        return 0;
-    }
+        return luaL_error(L, "invalid parameters");
 
-    UObject *Object = UnLua::GetUObject(L, 1);
-    if (!Object)
-    {
-        UE_LOG(LogUnLua, Log, TEXT("%s: Invalid object!"), ANSI_TO_TCHAR(__FUNCTION__));
-        return 0;
-    }
+    UObject* Object = UnLua::GetUObject(L, 1);
+    if (!UnLua::IsUObjectValid(Object))
+        return luaL_error(L, "invalid object");
 
-    UClass *Class = Cast<UClass>(UnLua::GetUObject(L, 2));
+    UObject* ClassObject = UnLua::GetUObject(L, 2);
+    if (!UnLua::IsUObjectValid(ClassObject))
+        return luaL_error(L, "invalid class");
+
+    UClass* Class = Cast<UClass>(ClassObject);
     if (!Class)
-    {
-        UE_LOG(LogUnLua, Log, TEXT("%s: Invalid class!"), ANSI_TO_TCHAR(__FUNCTION__));
-        return 0;
-    }
+        return luaL_error(L, "invalid class");
 
     bool bValid = Object->IsA(Class);
     lua_pushboolean(L, bValid);
     return 1;
 }
 
-static int32 UObject_Destroy(lua_State *L)
+static int32 UObject_Release(lua_State* L)
 {
-    int32 NumParams = lua_gettop(L);
-    if (NumParams != 1)
-    {
-        UE_LOG(LogUnLua, Log, TEXT("%s: Invalid parameters!"), ANSI_TO_TCHAR(__FUNCTION__));
-        return 0;
-    }
-
-    UObject *Object = UnLua::GetUObject(L, -1);
-    if (Object)
-    {
-        if (Object->IsA<UClass>())
-        {
-            UClass *Class = (UClass*)Object;
-            ClearLibrary(L, TCHAR_TO_ANSI(*FString::Printf(TEXT("%s%s"), Class->GetPrefixCPP(), *Class->GetName())));
-            GLuaCxt->GetManager()->CleanUpByClass(Class);
-            GObjectReferencer.RemoveObjectRef(Class);
-        }
-        else
-        {
-            int32 Type = lua_type(L, -1);
-            if (Type == LUA_TTABLE)
-            {
-                GLuaCxt->NotifyUObjectDeleted(Object, INDEX_NONE);
-            }
-        }
-    }
     return 0;
 }
 
 /**
  * Test whether two objects are identical
  */
-int32 UObject_Identical(lua_State *L)
+int32 UObject_Identical(lua_State* L)
 {
-    int32 NumParams = lua_gettop(L);
+    const int NumParams = lua_gettop(L);
     if (NumParams != 2)
+        return luaL_error(L, "invalid parameters");
+
+    if (lua_rawequal(L, 1, 2))
     {
-        UE_LOG(LogUnLua, Log, TEXT("%s: Invalid parameters!"), ANSI_TO_TCHAR(__FUNCTION__));
-        return 0;
+        lua_pushboolean(L, true);
+        return 1;
     }
 
-    UObject *A = UnLua::GetUObject(L, 1);
-    UObject *B = UnLua::GetUObject(L, 2);
+    const auto A = UnLua::GetUObject(L, 1);
+    if (!A)
+    {
+        lua_pushboolean(L, false);
+        return 1;
+    }
+
+    const auto B = UnLua::GetUObject(L, 2);
+    if (!B)
+    {
+        lua_pushboolean(L, false);
+        return 1;
+    }
+
     lua_pushboolean(L, A == B);
     return 1;
 }
 
+
 /**
  * GC function
  */
-int32 UObject_Delete(lua_State *L)
+int32 UObject_Delete(lua_State* L)
 {
-    int32 NumParams = lua_gettop(L);
+    const auto NumParams = lua_gettop(L);
     if (NumParams != 1)
-    {
-        UE_LOG(LogUnLua, Log, TEXT("%s: Invalid parameters!"), ANSI_TO_TCHAR(__FUNCTION__));
-        return 0;
-    }
+        return luaL_error(L, "invalid parameters");
 
-    UObject *Object = nullptr;
     bool bTwoLvlPtr = false;
     bool bClassMetatable = false;
-    void *Userdata = GetUserdata(L, 1, &bTwoLvlPtr, &bClassMetatable);
-    if (Userdata)
-    {
-        Object = bTwoLvlPtr ? (UObject*)(*((void**)Userdata)) : (UObject*)Userdata;
-    }
-    else
-    {
+    void* Userdata = GetUserdata(L, 1, &bTwoLvlPtr, &bClassMetatable);
+    if (!Userdata)
         return 0;
-    }
 
     if (bClassMetatable)
-    {
-        FClassDesc *Class = (FClassDesc*)Userdata;
-        if (Class->IsValid())
-        {
-            int32 Type = luaL_getmetatable(L, Class->GetAnsiName());
-            lua_pop(L, 1);
-            if (Type == LUA_TTABLE)        // meta table is registered again
-            {
-                if (Class->GetRefCount() > 1)
-                {
-                    Class->Release();
-                }
-                return 0;
-            }
-            else
-            {
-                if (Class->GetRefCount() == 1)
-                {
-                    FDelegateHelper::CleanUpByClass(Class->AsClass());
-                }
-            }
-        }
+        return 0;
 
-        GReflectionRegistry.UnRegisterClass(Class);
-    }
+    if (!bTwoLvlPtr)
+        return 0;
 
-    GObjectReferencer.RemoveObjectRef(Object);
+    UObject* Object = (UObject*)*(void**)Userdata;
+    if (UnLua::LowLevel::IsReleasedPtr(Object))
+        return 0;
 
+    UnLua::FLuaEnv::FindEnvChecked(L).GetObjectRegistry()->NotifyUObjectLuaGC(Object);
     return 0;
 }
 
@@ -341,18 +260,20 @@ int32 UObject_Delete(lua_State *L)
  */
 static const luaL_Reg UObjectLib[] =
 {
-    { "Load", UObject_Load },
-    { "IsValid", UObject_IsValid },
-    { "GetName", UObject_GetName },
-    { "GetOuter", UObject_GetOuter },
-    { "GetClass", UObject_GetClass },
-    { "GetWorld", UObject_GetWorld },
-    { "IsA", UObject_IsA },
-    { "Destroy", UObject_Destroy },
-    { "__eq", UObject_Identical },
-    { "__gc", UObject_Delete },
-    { nullptr, nullptr }
+    {"Load", UObject_Load},
+    {"IsValid", UObject_IsValid},
+    {"GetName", UObject_GetName},
+    {"GetOuter", UObject_GetOuter},
+    {"GetClass", UObject_GetClass},
+    {"GetWorld", UObject_GetWorld},
+    {"IsA", UObject_IsA},
+    {"Release", UObject_Release},
+    {"Destroy", UObject_Release},
+    {"__eq", UObject_Identical},
+    {"__gc", UObject_Delete},
+    {nullptr, nullptr}
 };
+
 
 /**
  * Export UObject
@@ -360,21 +281,19 @@ static const luaL_Reg UObjectLib[] =
 BEGIN_EXPORT_REFLECTED_CLASS(UObject)
     ADD_LIB(UObjectLib)
 END_EXPORT_CLASS()
+
 IMPLEMENT_EXPORTED_CLASS(UObject)
 
 /**
  * Export FSoftObjectPtr
  */
-static int32 FSoftObjectPtr_ToString(lua_State *L)
+static int32 FSoftObjectPtr_ToString(lua_State* L)
 {
     int32 NumParams = lua_gettop(L);
     if (NumParams != 1)
-    {
-        UE_LOG(LogUnLua, Log, TEXT("%s: Invalid parameters for __tostring!"), ANSI_TO_TCHAR(__FUNCTION__));
-        return 0;
-    }
+        return luaL_error(L, "invalid parameters for __tostring");
 
-    FSoftObjectPtr *A = (FSoftObjectPtr*)GetCppInstanceFast(L, 1);
+    FSoftObjectPtr* A = (FSoftObjectPtr*)GetCppInstanceFast(L, 1);
     if (!A)
     {
         int32 Type = luaL_getmetafield(L, 1, "__name");
@@ -386,14 +305,14 @@ static int32 FSoftObjectPtr_ToString(lua_State *L)
         return 1;
     }
 
-    lua_pushstring(L, TCHAR_TO_ANSI(*A->ToString()));
+    lua_pushstring(L, TCHAR_TO_UTF8(*A->ToString()));
     return 1;
 }
 
 static const luaL_Reg FSoftObjectPtrLib[] =
 {
-    { "__tostring", FSoftObjectPtr_ToString },
-    { nullptr, nullptr }
+    {"__tostring", FSoftObjectPtr_ToString},
+    {nullptr, nullptr}
 };
 
 BEGIN_EXPORT_CLASS(FSoftObjectPtr, const UObject*)
@@ -402,10 +321,13 @@ BEGIN_EXPORT_CLASS(FSoftObjectPtr, const UObject*)
     ADD_CONST_FUNCTION_EX("IsPending", bool, IsPending)
     ADD_FUNCTION_EX("Reset", void, Reset)
     ADD_FUNCTION_EX("Set", void, operator=, const UObject*)
+    ADD_FUNCTION_EX("GetAssetName", FString, GetAssetName)
+    ADD_FUNCTION_EX("GetLongPackageName", FString, GetLongPackageName)
     ADD_CONST_FUNCTION_EX("Get", UObject*, Get)
     ADD_CONST_FUNCTION_EX("LoadSynchronous", UObject*, LoadSynchronous)
     ADD_LIB(FSoftObjectPtrLib)
 END_EXPORT_CLASS()
+
 IMPLEMENT_EXPORTED_CLASS(FSoftObjectPtr)
 
 /**
@@ -417,6 +339,7 @@ BEGIN_EXPORT_CLASS(FLazyObjectPtr, const UObject*)
     ADD_FUNCTION_EX("Set", void, operator=, const UObject*)
     ADD_CONST_FUNCTION_EX("Get", UObject*, Get)
 END_EXPORT_CLASS()
+
 IMPLEMENT_EXPORTED_CLASS(FLazyObjectPtr)
 
 /**
@@ -428,4 +351,5 @@ BEGIN_EXPORT_CLASS(FWeakObjectPtr, const UObject*)
     ADD_CONST_FUNCTION_EX("Get", UObject*, Get)
     ADD_CONST_FUNCTION_EX("IsValid", bool, IsValid)
 END_EXPORT_CLASS()
+
 IMPLEMENT_EXPORTED_CLASS(FWeakObjectPtr)

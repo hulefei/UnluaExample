@@ -1,6 +1,6 @@
 // Tencent is pleased to support the open source community by making UnLua available.
 // 
-// Copyright (C) 2019 THL A29 Limited, a Tencent company. All rights reserved.
+// Copyright (C) 2019 Tencent. All rights reserved.
 //
 // Licensed under the MIT License (the "License"); 
 // you may not use this file except in compliance with the License. You may obtain a copy of the License at
@@ -14,31 +14,28 @@
 
 #pragma once
 
-#include "UnLuaBase.h"
+#include "Containers/StaticBitArray.h"
+#include "lua.hpp"
+#include "ParamBufferAllocator.h"
+#include "Registries/FunctionRegistry.h"
+#include "ReflectionUtils/PropertyDesc.h"
 
-#define ENABLE_PERSISTENT_PARAM_BUFFER 1            // option to allocate persistent buffer for UFunction's parameters
-
-struct lua_State;
 struct FParameterCollection;
-class FPropertyDesc;
 
 /**
  * Function descriptor
  */
 class FFunctionDesc
 {
-    friend class FReflectionRegistry;
-
 public:
-    FFunctionDesc(UFunction *InFunction, FParameterCollection *InDefaultParams, int32 InFunctionRef = INDEX_NONE);
-    ~FFunctionDesc();
+    FFunctionDesc(UFunction *InFunction, FParameterCollection *InDefaultParams);
 
     /**
      * Check the validity of this function
      *
      * @return - true if the function is valid, false otherwise
      */
-    FORCEINLINE bool IsValid() const { return Function != nullptr; }
+    FORCEINLINE bool IsValid() const { return Function.IsValid(); }
 
     /**
      * Test if this function has return property
@@ -55,25 +52,11 @@ public:
     FORCEINLINE bool IsLatentFunction() const { return LatentPropertyIndex > INDEX_NONE; }
 
     /**
-     * Get the number of properties (includes both in and out properties)
-     *
-     * @return - the number of properties
-     */
-    FORCEINLINE uint8 GetNumProperties() const { return Function->NumParms; }
-
-    /**
      * Get the number of out properties
      *
      * @return - the number of out properties. out properties means return property or non-const reference properties
      */
     FORCEINLINE uint8 GetNumOutProperties() const { return ReturnPropertyIndex > INDEX_NONE ? OutPropertyIndices.Num() + 1 : OutPropertyIndices.Num(); }
-
-    /**
-     * Get the number of reference properties
-     *
-     * @return - the number of reference properties.
-     */
-    FORCEINLINE uint8 GetNumRefProperties() const { return NumRefProperties; }
 
     /**
      * Get the number of non-const reference properties
@@ -87,19 +70,14 @@ public:
      *
      * @return - the UFunction
      */
-    FORCEINLINE UFunction* GetFunction() const { return Function; }
+    FORCEINLINE UFunction* GetFunction() const { return Function.Get(); }
 
-    /**
-     * Call Lua function that overrides this UFunction
-     *
-     * @param Stack - script execution stack
-     * @param RetValueAddress - address of return value
-     * @param bRpcCall - whether this function is a RPC function
-     * @param bUnpackParams - whether to unpack parameters from the stack
-     * @return - true if the Lua function executes successfully, false otherwise
-     */
-    bool CallLua(UObject *Context, FFrame &Stack, void *RetValueAddress, bool bRpcCall, bool bUnpackParams);
-
+    FORCEINLINE const char* GetLuaFunctionName() const { return LuaFunctionName->Get(); }
+ 
+    void CallLua(lua_State* L, lua_Integer FunctionRef, lua_Integer SelfRef, FFrame& Stack, RESULT_DECL);
+ 
+    bool CallLua(lua_State* L, int32 LuaRef, void* Params, UObject* Self);
+ 
     /**
      * Call this UFunction
      *
@@ -129,27 +107,24 @@ public:
     void BroadcastMulticastDelegate(lua_State *L, int32 NumParams, int32 FirstParamIndex, FMulticastScriptDelegate *ScriptDelegate);
 
 private:
-    void* PreCall(lua_State *L, int32 NumParams, int32 FirstParamIndex, TArray<bool> &CleanupFlags, void *Userdata = nullptr);
-    int32 PostCall(lua_State *L, int32 NumParams, int32 FirstParamIndex, void *Params, const TArray<bool> &CleanupFlags);
+    typedef TStaticBitArray<64U> FFlagArray;
+    void PreCall(lua_State* L, int32 NumParams, int32 FirstParamIndex, FFlagArray& CleanupFlags, void* Params, void* Userdata = nullptr);
+    int32 PostCall(lua_State* L, int32 NumParams, int32 FirstParamIndex, void* Params, const FFlagArray& CleanupFlags);
 
     bool CallLuaInternal(lua_State *L, void *InParams, FOutParmRec *OutParams, void *RetValueAddress) const;
 
-    UFunction *Function;
+    FORCEINLINE bool CheckObject(UObject* Object, FString& Error) const;
+
+    TWeakObjectPtr<UFunction> Function;
     FString FuncName;
-#if ENABLE_PERSISTENT_PARAM_BUFFER
-    void *Buffer;
-#endif
-#if !SUPPORTS_RPC_CALL
-    FOutParmRec *OutParmRec;
-#endif
-    TArray<FPropertyDesc*> Properties;
+    TSharedPtr<FParamBufferAllocator> Buffer;
+    TArray<TUniquePtr<FPropertyDesc>> Properties;
     TArray<int32> OutPropertyIndices;
     FParameterCollection *DefaultParams;
     int32 ReturnPropertyIndex;
     int32 LatentPropertyIndex;
-    int32 FunctionRef;
-    uint8 NumRefProperties;
-    uint8 NumCalls;                 // RECURSE_LIMIT is 120 or 250 which is less than 256, so use a byte...
     uint8 bStaticFunc : 1;
     uint8 bInterfaceFunc : 1;
+    int32 ParmsSize;
+    TUniquePtr<FTCHARToUTF8> LuaFunctionName;
 };

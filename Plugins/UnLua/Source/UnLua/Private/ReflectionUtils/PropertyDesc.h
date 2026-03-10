@@ -1,6 +1,6 @@
 // Tencent is pleased to support the open source community by making UnLua available.
 // 
-// Copyright (C) 2019 THL A29 Limited, a Tencent company. All rights reserved.
+// Copyright (C) 2019 Tencent. All rights reserved.
 //
 // Licensed under the MIT License (the "License"); 
 // you may not use this file except in compliance with the License. You may obtain a copy of the License at
@@ -14,15 +14,18 @@
 
 #pragma once
 
+#include "lua.hpp"
+#include "LowLevel.h"
 #include "UnLuaBase.h"
 #include "UnLuaCompatibility.h"
+#include "UObject/WeakFieldPtr.h"
 
 /**
  * new FProperty types
  */
 enum
 {
-#if ENGINE_MINOR_VERSION > 22
+#if ENGINE_MAJOR_VERSION > 4 || (ENGINE_MAJOR_VERSION == 4 && ENGINE_MINOR_VERSION > 22)
     CPT_MulticastSparseDelegate = CPT_Unused_Index_19,
 #endif
     CPT_Enum = CPT_Unused_Index_21,
@@ -39,14 +42,12 @@ class FPropertyDesc : public UnLua::ITypeInterface
 public:
     static FPropertyDesc* Create(FProperty *InProperty);
 
-    virtual ~FPropertyDesc() {}
-
     /**
      * Check the validity of this property
      *
      * @return - true if the property is valid, false otherwise
      */
-    FORCEINLINE bool IsValid() const { return Property != nullptr; }
+    virtual bool IsValid() const override;
 
     /**
      * Test if this property is a const reference parameter.
@@ -77,6 +78,13 @@ public:
     FORCEINLINE bool IsReturnParameter() const { return Property->HasAnyPropertyFlags(CPF_ReturnParm); }
 
     /**
+     * Test if this property is the reference parameter
+     *
+     * @return - true if the property is the return parameter, false otherwise
+     */
+    FORCEINLINE bool IsReferenceParameter() const { return Property->HasAnyPropertyFlags(CPF_ReferenceParm); }
+
+    /**
      * Get the 'true' property
      *
      * @return - the FProperty
@@ -97,30 +105,6 @@ public:
      * @see FProperty::CopySingleValue(...)
      */
     FORCEINLINE void CopyValue(void *ContainerPtr, const void *Src) const { Property->CopySingleValue(Property->ContainerPtrToValuePtr<void>(ContainerPtr), Src); }
-
-    /**
-     * Get the value of this property
-     *
-     * @param ContainerPtr - the address of the container for this property
-     * @param bCreateCopy (Optional) - whether to create a copy for the value
-     */
-    FORCEINLINE void GetValue(lua_State *L, const void *ContainerPtr, bool bCreateCopy) const { GetValueInternal(L, Property->ContainerPtrToValuePtr<void>(ContainerPtr), bCreateCopy); }
-
-    /**
-     * Set the value of this property as an element at the given Lua index
-     *
-     * @param ContainerPtr - the address of the container for this property
-     * @param IndexInStack - Lua index
-     * @param bCopyValue - whether to create a copy for the value
-     * @return - true if 'ContainerPtr' should be cleaned up by 'DestroyValue_InContainer', false otherwise
-     */
-    FORCEINLINE bool SetValue(lua_State *L, void *ContainerPtr, int32 IndexInStack = -1, bool bCopyValue = true) const
-    {
-        return SetValueInternal(L, Property->ContainerPtrToValuePtr<void>(ContainerPtr), IndexInStack, bCopyValue);
-    }
-
-    virtual void GetValueInternal(lua_State *L, const void *ValuePtr, bool bCreateCopy) const = 0;
-    virtual bool SetValueInternal(lua_State *L, void *ValuePtr, int32 IndexInStack = -1, bool bCopyValue = true) const = 0;
 
     /**
      * Copy an element at the given Lua index to the value of this property
@@ -150,16 +134,105 @@ public:
     virtual int32 GetAlignment() const override { return Property->GetMinAlignment(); }
     virtual uint32 GetValueTypeHash(const void *Src) const override { return Property->GetValueTypeHash(Src); }
     virtual void Initialize(void *Dest) const override { Property->InitializeValue(Dest); }
-    virtual void Destruct(void *Dest) const override { Property->DestroyValue(Dest); }
+
+    virtual void Destruct(void* Dest) const override
+    {
+        if (PropertyPtr.IsValid())
+            Property->DestroyValue(Dest);
+    }
+
     virtual void Copy(void *Dest, const void *Src) const override { Property->CopySingleValue(Dest, Src); }
     virtual bool Identical(const void *A, const void *B) const override { return Property->Identical(A, B); }
-    virtual FString GetName() const override { return TEXT(""); }
+    virtual FString GetName() const override { return Name; }
     virtual FProperty* GetUProperty() const override { return Property; }
-    virtual void Read(lua_State *L, const void *ContainerPtr, bool bCreateCopy) const override { GetValueInternal(L, Property->ContainerPtrToValuePtr<void>(ContainerPtr), bCreateCopy); }
-    virtual void Write(lua_State *L, void *ContainerPtr, int32 IndexInStack) const override { SetValueInternal(L, Property->ContainerPtrToValuePtr<void>(ContainerPtr), IndexInStack, true); }
 
+    virtual void ReadValue_InContainer(lua_State *L, const void *ContainerPtr, bool bCreateCopy) const override 
+    {
+        if (UNLIKELY(!PropertyPtr.IsValid()))
+        {
+            UE_LOG(LogUnLua, Warning, TEXT("attempt to read invalid property '%s'"), *Name);
+            lua_pushnil(L);
+            return;
+        }
+
+        if (UnLua::LowLevel::IsReleasedPtr(ContainerPtr))
+        {
+            UE_LOG(LogUnLua, Warning, TEXT("attempt to read property '%s' on released object"), *Name);
+            lua_pushnil(L);
+            return;
+        }
+
+        GetValueInternal(L, PropertyPtr->ContainerPtrToValuePtr<void*>(ContainerPtr), bCreateCopy);
+    }
+
+    virtual void ReadValue(lua_State *L, const void *ValuePtr, bool bCreateCopy) const override 
+    {
+        if (UNLIKELY(!PropertyPtr.IsValid()))
+        {
+            UE_LOG(LogUnLua, Warning, TEXT("attempt to read invalid property '%s'"), *Name);
+            lua_pushnil(L);
+            return;
+        }
+
+        if (UnLua::LowLevel::IsReleasedPtr(ValuePtr))
+        {
+            UE_LOG(LogUnLua, Warning, TEXT("attempt to read property '%s' on released object"), *Name);
+            lua_pushnil(L);
+            return;
+        }
+        
+        GetValueInternal(L, ValuePtr, bCreateCopy);
+    }
+
+    virtual bool WriteValue_InContainer(lua_State *L, void *ContainerPtr, int32 IndexInStack, bool bCreateCopy) const override 
+    {
+        if (UNLIKELY(!PropertyPtr.IsValid()))
+        {
+            UE_LOG(LogUnLua, Warning, TEXT("attempt to write invalid property %s"), *Name);
+            lua_pushnil(L);
+            return false;
+        }
+
+        if (UNLIKELY(UnLua::LowLevel::IsReleasedPtr(ContainerPtr)))
+        {
+            UE_LOG(LogUnLua, Warning, TEXT("attempt to write property '%s' on released object"), *Name);
+            return false;
+        }
+
+        return SetValueInternal(L, PropertyPtr->ContainerPtrToValuePtr<void*>(ContainerPtr), IndexInStack, bCreateCopy); 
+    }
+
+    virtual bool WriteValue(lua_State *L, void *ValuePtr, int32 IndexInStack, bool bCreateCopy) const override 
+    {
+        if (UNLIKELY(!PropertyPtr.IsValid()))
+        {
+            UE_LOG(LogUnLua, Warning, TEXT("attempt to write invalid property %s"), *Name);
+            lua_pushnil(L);
+            return false;
+        }
+
+        if (UNLIKELY(UnLua::LowLevel::IsReleasedPtr(ValuePtr)))
+        {
+            UE_LOG(LogUnLua, Warning, TEXT("attempt to write property '%s' on released object"), *Name);
+            return false;
+        }
+        
+        return SetValueInternal(L, ValuePtr, IndexInStack, bCreateCopy); 
+    }
+
+#if ENABLE_TYPE_CHECK == 1
+    virtual bool CheckPropertyType(lua_State* L, int32 IndexInStack, FString& ErrorMsg, void* UserData = nullptr) { return true; };
+#endif
+
+    void SetPropertyType(int8 Type);
+    int8 GetPropertyType();
+	
 protected:
-    explicit FPropertyDesc(FProperty *InProperty) : Property(InProperty) {}
+    explicit FPropertyDesc(FProperty *InProperty);
+
+    virtual void GetValueInternal(lua_State *L, const void *ValuePtr, bool bCreateCopy) const = 0;
+
+    virtual bool SetValueInternal(lua_State *L, void *ValuePtr, int32 IndexInStack = -1, bool bCopyValue = true) const = 0;
 
     union
     {
@@ -180,6 +253,9 @@ protected:
         FDelegateProperty *DelegateProperty;
         FMulticastDelegateProperty *MulticastDelegateProperty;
     };
+    TWeakFieldPtr<FProperty> PropertyPtr;
+    int8 PropertyType;
+    FString Name = TEXT("");
 };
 
 UNLUA_API int32 GetPropertyType(const FProperty *Property);

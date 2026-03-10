@@ -1,6 +1,6 @@
 // Tencent is pleased to support the open source community by making UnLua available.
 // 
-// Copyright (C) 2019 THL A29 Limited, a Tencent company. All rights reserved.
+// Copyright (C) 2019 Tencent. All rights reserved.
 //
 // Licensed under the MIT License (the "License"); 
 // you may not use this file except in compliance with the License. You may obtain a copy of the License at
@@ -19,7 +19,7 @@ struct TPrimitiveTypeWrapper
 {
     friend uint32 GetTypeHash(TPrimitiveTypeWrapper<T> In)
     {
-#if ENGINE_MINOR_VERSION > 22
+#if ENGINE_MAJOR_VERSION > 4 || (ENGINE_MAJOR_VERSION == 4 && ENGINE_MINOR_VERSION > 22)
         static_assert(TModels<CGetTypeHashable, T>::Value, "type must support GetTypeHash()!");
 #else
         static_assert(THasGetTypeHash<T>::Value, "type must support GetTypeHash()!");
@@ -37,7 +37,7 @@ struct TAggregateTypeWrapper
 {
     friend uint32 GetTypeHash(const TAggregateTypeWrapper<T> &In)
     {
-#if ENGINE_MINOR_VERSION > 22
+#if ENGINE_MAJOR_VERSION > 4 || (ENGINE_MAJOR_VERSION == 4 && ENGINE_MINOR_VERSION > 22)
         static_assert(TModels<CGetTypeHashable, T>::Value, "type must support GetTypeHash()!");
 #else
         static_assert(THasGetTypeHash<T>::Value, "type must support GetTypeHash()!");
@@ -74,4 +74,3 @@ EXPORT_PRIMITIVE_TYPE(double, TPrimitiveTypeWrapper<double>, double)
 EXPORT_PRIMITIVE_TYPE(bool, TPrimitiveTypeWrapper<bool>, bool)
 EXPORT_PRIMITIVE_TYPE(FName, TPrimitiveTypeWrapper<FName>, FName)
 EXPORT_PRIMITIVE_TYPE(FString, TAggregateTypeWrapper<FString>, const FString&)
-//EXPORT_PRIMITIVE_TYPE(FText, TAggregateTypeWrapper<FText>, const FText&)

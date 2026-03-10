@@ -1,6 +1,6 @@
 // Tencent is pleased to support the open source community by making UnLua available.
 // 
-// Copyright (C) 2019 THL A29 Limited, a Tencent company. All rights reserved.
+// Copyright (C) 2019 Tencent. All rights reserved.
 //
 // Licensed under the MIT License (the "License"); 
 // you may not use this file except in compliance with the License. You may obtain a copy of the License at
@@ -16,6 +16,11 @@
 
 #include "CoreUObject.h"
 
+namespace UnLua
+{
+    class FLuaEnv;
+}
+
 class FPropertyDesc;
 class FFunctionDesc;
 class FFieldDesc;
@@ -25,151 +30,80 @@ class FFieldDesc;
  */
 class FClassDesc
 {
-    friend class FReflectionRegistry;
-
 public:
-    enum class EType
+    FClassDesc(UnLua::FLuaEnv *Env, UStruct *InStruct, const FString &InName);
+
+    FORCEINLINE bool IsValid() const { return true; }
+
+    FORCEINLINE bool IsStructValid() const { return Struct.IsValid(); }
+
+    FORCEINLINE bool IsScriptStruct() const { return bIsScriptStruct; }
+
+    FORCEINLINE bool IsClass() const { return bIsClass; }
+
+    FORCEINLINE bool IsInterface() const { return bIsInterface; }
+
+    FORCEINLINE bool IsNative() const { return bIsNative; }
+
+    FORCEINLINE UStruct* AsStruct()
     {
-        SCRIPTSTRUCT,
-        CLASS,
-        UNKNOWN
-    };
+        Load();
+        return Struct.Get();
+    }
 
-    FClassDesc(UStruct *InStruct, const FString &InName, EType InType);
-    ~FClassDesc();
+    FORCEINLINE UScriptStruct* AsScriptStruct()
+    {
+        if (!bIsScriptStruct)
+            return nullptr;
+        Load();
+        return static_cast<UScriptStruct*>(Struct.Get());
+    }
 
-    FORCEINLINE bool IsValid() const { return Type != EType::UNKNOWN && Struct/* && Struct->IsValidLowLevel()*/; }
+    FORCEINLINE UClass* AsClass()
+    {
+        if (!bIsClass)
+            return nullptr;
+        Load();
+        return static_cast<UClass*>(Struct.Get());
+    }
 
-    FORCEINLINE bool IsScriptStruct() const { return Type == EType::SCRIPTSTRUCT; }
-
-    FORCEINLINE bool IsClass() const { return Type == EType::CLASS; }
-
-    FORCEINLINE bool IsInterface() const { return Type == EType::CLASS && Class->HasAnyClassFlags(CLASS_Interface) && Class != UInterface::StaticClass(); }
-
-    FORCEINLINE bool IsNative() const { return Struct->IsNative(); }
-
-    FORCEINLINE UStruct* AsStruct() const { return Struct; }
-
-    FORCEINLINE UScriptStruct* AsScriptStruct() const { return Type == EType::SCRIPTSTRUCT ? ScriptStruct : nullptr; }
-
-    FORCEINLINE UClass* AsClass() const { return Type == EType::CLASS ? Class : nullptr; }
-
-    FORCEINLINE FClassDesc* GetParent() const { return Parent; }
-
-    FORCEINLINE const FString& GetName() const { return ClassName; }
-
-    FORCEINLINE FName GetFName() const { return ClassFName; }
-
-    FORCEINLINE const char* GetAnsiName() const { return ClassAnsiName.Get(); }
+    FORCEINLINE FString GetName() const { return ClassName; }
 
     FORCEINLINE int32 GetSize() const { return Size; }
 
     FORCEINLINE uint8 GetUserdataPadding() const { return UserdataPadding; }
 
-    FORCEINLINE int32 GetRefCount() const { return RefCount; }
+    FORCEINLINE TSharedPtr<FPropertyDesc> GetProperty(int32 Index) { return Index > INDEX_NONE && Index < Properties.Num() ? Properties[Index] : nullptr; }
 
-    FORCEINLINE void AddRef() { ++RefCount; }
+    FORCEINLINE TSharedPtr<FFunctionDesc> GetFunction(int32 Index) { return Index > INDEX_NONE && Index < Functions.Num() ? Functions[Index] : nullptr; }
 
-    FORCEINLINE FPropertyDesc* GetProperty(int32 Index) { return Index > INDEX_NONE && Index < Properties.Num() ? Properties[Index] : nullptr; }
+    TSharedPtr<FFieldDesc> RegisterField(FName FieldName, FClassDesc *QueryClass = nullptr);
 
-    FORCEINLINE FFunctionDesc* GetFunction(int32 Index) { return Index > INDEX_NONE && Index < Functions.Num() ? Functions[Index] : nullptr; }
+    void GetInheritanceChain(TArray<FClassDesc*>& Chain);
 
-    bool Release(bool bKeepAlive = false);
-
-    void Reset();
-
-    template <typename CharType>
-    FFieldDesc* RegisterField(const CharType *FieldName)
-    {
-        return RegisterField(FName(FieldName), this);
-    }
-
-    FFieldDesc* RegisterField(FName FieldName, FClassDesc *QueryClass);
-
-    void GetInheritanceChain(TArray<FString> &NameChain, TArray<UStruct*> &StructChain) const;
-
-    static EType GetType(UStruct *InStruct)
-    {
-        EType Type = EType::UNKNOWN;
-        UScriptStruct *ScriptStruct = Cast<UScriptStruct>(InStruct);
-        if (ScriptStruct)
-        {
-            Type = EType::SCRIPTSTRUCT;
-        }
-        else
-        {
-            UClass *Class = Cast<UClass>(InStruct);
-            if (Class)
-            {
-                Type = EType::CLASS;
-            }
-        }
-        return Type;
-    }
+    void Load();
+    
+    void UnLoad();
 
 private:
-    union
-    {
-        UStruct *Struct;
-        UScriptStruct *ScriptStruct;
-        UClass *Class;
-    };
+    UStruct* RawStructPtr; // TODO:refactor
+    TWeakObjectPtr<UStruct> Struct;
 
     FString ClassName;
-    FName ClassFName;
-    TStringConversion<TStringConvert<TCHAR, ANSICHAR>> ClassAnsiName;
 
-    EType Type;
-    uint8 UserdataPadding;            // only used for UScriptStruct
-    int32 Size;
-    int32 RefCount;
+    uint8 bIsScriptStruct : 1;
+    uint8 bIsClass : 1;
+    uint8 bIsInterface : 1;
+    uint8 bIsNative : 1;
 
-    FClassDesc *Parent;
-    TArray<FClassDesc*> Interfaces;
+    int32 UserdataPadding : 8;            // only used for UScriptStruct
+    int32 Size : 24;
 
-    TMap<FName, FFieldDesc*> Fields;
-    TArray<FPropertyDesc*> Properties;
-    TArray<FFunctionDesc*> Functions;
+    TMap<FName, TSharedPtr<FFieldDesc>> Fields;
+    TArray<TSharedPtr<FPropertyDesc>> Properties;
+    TArray<TSharedPtr<FFunctionDesc>> Functions;
+    TArray<FClassDesc*> SuperClasses;
+    UnLua::FLuaEnv* Env;
 
     struct FFunctionCollection *FunctionCollection;
-};
-
-/**
- * Helper class to prevent releasing class descriptors
- */
-class FScopedSafeClass
-{
-public:
-    explicit FScopedSafeClass(FClassDesc *InClass)
-    {
-        AddClass(InClass);
-    }
-
-    explicit FScopedSafeClass(const TArray<FClassDesc*> &InClasses)
-    {
-        for (FClassDesc *InClass : InClasses)
-        {
-            AddClass(InClass);
-        }
-    }
-
-    ~FScopedSafeClass()
-    {
-        for (FClassDesc *Class : Classes)
-        {
-            Class->Release(true);
-        }
-    }
-
-private:
-    void AddClass(FClassDesc *InClass)
-    {
-        if (InClass)
-        {
-            InClass->AddRef();
-            Classes.Add(InClass);
-        }
-    }
-
-    TArray<FClassDesc*> Classes;
 };

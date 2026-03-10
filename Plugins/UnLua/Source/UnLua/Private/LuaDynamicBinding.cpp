@@ -1,6 +1,6 @@
 // Tencent is pleased to support the open source community by making UnLua available.
 // 
-// Copyright (C) 2019 THL A29 Limited, a Tencent company. All rights reserved.
+// Copyright (C) 2019 Tencent. All rights reserved.
 //
 // Licensed under the MIT License (the "License"); 
 // you may not use this file except in compliance with the License. You may obtain a copy of the License at
@@ -13,7 +13,6 @@
 // See the License for the specific language governing permissions and limitations under the License.
 
 #include "LuaDynamicBinding.h"
-#include "lua.hpp"
 
 FLuaDynamicBinding GLuaDynamicBinding;
 
@@ -68,7 +67,7 @@ FScopedLuaDynamicBinding::~FScopedLuaDynamicBinding()
     if (bValid)
     {
         int32 InitializerTableRef = GLuaDynamicBinding.Pop();
-        if (InitializerTableRef != INDEX_NONE)
+        if (InitializerTableRef != LUA_NOREF)
         {
             check(L);
             luaL_unref(L, LUA_REGISTRYINDEX, InitializerTableRef);

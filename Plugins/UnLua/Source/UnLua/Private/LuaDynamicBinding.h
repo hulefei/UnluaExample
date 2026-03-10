@@ -1,6 +1,6 @@
 // Tencent is pleased to support the open source community by making UnLua available.
 // 
-// Copyright (C) 2019 THL A29 Limited, a Tencent company. All rights reserved.
+// Copyright (C) 2019 Tencent. All rights reserved.
 //
 // Licensed under the MIT License (the "License"); 
 // you may not use this file except in compliance with the License. You may obtain a copy of the License at
@@ -15,11 +15,12 @@
 #pragma once
 
 #include "CoreUObject.h"
+#include "lua.hpp"
 
 struct FLuaDynamicBinding
 {
     FLuaDynamicBinding()
-        : Class(nullptr), InitializerTableRef(INDEX_NONE)
+        : Class(nullptr), InitializerTableRef(LUA_NOREF)
     {}
 
     bool IsValid(UClass *InClass) const;

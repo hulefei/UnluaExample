@@ -1,6 +1,6 @@
 // Tencent is pleased to support the open source community by making UnLua available.
 // 
-// Copyright (C) 2019 THL A29 Limited, a Tencent company. All rights reserved.
+// Copyright (C) 2019 Tencent. All rights reserved.
 //
 // Licensed under the MIT License (the "License"); 
 // you may not use this file except in compliance with the License. You may obtain a copy of the License at
@@ -14,23 +14,66 @@
 
 #include "PropertyDesc.h"
 #include "ClassDesc.h"
-#include "ReflectionRegistry.h"
+#include "LowLevel.h"
 #include "LuaCore.h"
-#include "LuaContext.h"
-#include "DelegateHelper.h"
+#include "LuaEnv.h"
 #include "Containers/LuaSet.h"
 #include "Containers/LuaMap.h"
+#include "ObjectReferencer.h"
 
-class FStructPropertyDesc : public FPropertyDesc
+FPropertyDesc::FPropertyDesc(FProperty *InProperty) : Property(InProperty) 
 {
-public:
-    explicit FStructPropertyDesc(FProperty *InProperty)
-        : FPropertyDesc(InProperty), bFirstPropOfScriptStruct(GetPropertyOuter(Property)->IsA<UScriptStruct>() && Property->GetOffset_ForInternal() == 0)
-    {}
+    PropertyType = CPT_None;
+    PropertyPtr = InProperty;
+    Name = Property->GetName();
+}
 
-protected:
-    bool bFirstPropOfScriptStruct;
-};
+bool FPropertyDesc::IsValid() const
+{
+    if (!PropertyPtr.IsValid())
+        return false;
+    
+#if ENGINE_MAJOR_VERSION <= 4 && ENGINE_MINOR_VERSION < 25
+    return UnLua::IsUObjectValid(Property);
+#else
+    bool bValid = true;
+
+    switch (PropertyType)
+    {
+    case CPT_Interface:
+        {
+            bValid = UnLua::IsUObjectValid(((FInterfaceProperty*)Property)->InterfaceClass);
+            break;
+        }
+    case CPT_Delegate:
+        {
+            bValid = UnLua::IsUObjectValid(((FDelegateProperty*)Property)->SignatureFunction);
+            break;
+        }
+    case CPT_MulticastDelegate:
+    case CPT_MulticastSparseDelegate:
+        {
+            bValid = UnLua::IsUObjectValid(((FMulticastDelegateProperty*)Property)->SignatureFunction);
+            break;
+        }
+    case CPT_Struct:
+        {
+            bValid = UnLua::IsUObjectValid(((FStructProperty*)Property)->Struct);
+            break;
+        }
+    case CPT_ObjectReference:
+    case CPT_WeakObjectReference:
+    case CPT_LazyObjectReference:
+    case CPT_SoftObjectReference:
+        {
+            bValid = UnLua::IsUObjectValid(((FObjectPropertyBase*)Property)->PropertyClass);
+            break;
+        }
+    }
+
+    return bValid;
+#endif
+}
 
 /**
  * Integer property descriptor
@@ -57,6 +100,31 @@ public:
         NumericProperty->SetIntPropertyValue(ValuePtr, (uint64)lua_tointeger(L, IndexInStack));
         return false;
     }
+
+#if ENABLE_TYPE_CHECK == 1
+    virtual bool CheckPropertyType(lua_State* L, int32 IndexInStack, FString& ErrorMsg, void* UserData)
+    {
+        int32 Type = lua_type(L, IndexInStack);
+        if (Type != LUA_TNIL)
+        {
+            if (Type != LUA_TNUMBER)
+            {
+                ErrorMsg = FString::Printf(TEXT("integer needed but got %s"), UTF8_TO_TCHAR(lua_typename(L, Type)));
+                return false;
+            }
+            else
+            {
+                if (!lua_isinteger(L, IndexInStack))
+                {
+                    ErrorMsg = FString::Printf(TEXT("integer needed but got float or double"));
+                    return false;
+                }
+            }
+        }
+
+        return true;
+    };
+#endif
 };
 
 /**
@@ -84,6 +152,23 @@ public:
         NumericProperty->SetFloatingPointPropertyValue(ValuePtr, lua_tonumber(L, IndexInStack));
         return false;
     }
+
+#if ENABLE_TYPE_CHECK == 1
+    virtual bool CheckPropertyType(lua_State* L, int32 IndexInStack, FString& ErrorMsg, void* UserData)
+    {
+        int32 Type = lua_type(L, IndexInStack);
+        if (Type != LUA_TNIL)
+        {
+            if (Type != LUA_TNUMBER)
+            {
+                ErrorMsg = FString::Printf(TEXT("number needed but got %s"), UTF8_TO_TCHAR(lua_typename(L, Type)));
+                return false;
+            }
+        }
+
+        return true;
+    };
+#endif
 };
 
 /**
@@ -95,7 +180,6 @@ public:
     explicit FEnumPropertyDesc(FProperty *InProperty)
         : FPropertyDesc(InProperty)
     {
-        RegisterEnum(*GLuaCxt, EnumProperty->GetEnum());
     }
 
     virtual void GetValueInternal(lua_State *L, const void *ValuePtr, bool bCreateCopy) const override
@@ -115,6 +199,31 @@ public:
         EnumProperty->GetUnderlyingProperty()->SetIntPropertyValue(ValuePtr, lua_tointeger(L, IndexInStack));
         return false;
     }
+
+#if ENABLE_TYPE_CHECK == 1
+    virtual bool CheckPropertyType(lua_State* L, int32 IndexInStack, FString& ErrorMsg, void* UserData)
+    {
+        int32 Type = lua_type(L, IndexInStack);
+        if (Type != LUA_TNIL)
+        {
+            if (Type != LUA_TNUMBER)
+            {
+                ErrorMsg = FString::Printf(TEXT("integer needed but got %s"), UTF8_TO_TCHAR(lua_typename(L, Type)));
+                return false;
+            }
+            else
+            {
+                if (!lua_isinteger(L, IndexInStack))
+                {
+                    ErrorMsg = FString::Printf(TEXT("integer needed but got float or double"));
+                    return false;
+                }
+            }
+        }
+
+        return true;
+    };
+#endif
 };
 
 /**
@@ -131,10 +240,26 @@ public:
     }
 
     virtual bool SetValueInternal(lua_State *L, void *ValuePtr, int32 IndexInStack, bool bCopyValue) const override
-    {
+    {  
         BoolProperty->SetPropertyValue(ValuePtr, lua_toboolean(L, IndexInStack) != 0);
         return false;
     }
+
+#if ENABLE_TYPE_CHECK == 1
+    virtual bool CheckPropertyType(lua_State* L, int32 IndexInStack, FString& ErrorMsg, void* UserData)
+    {
+        int32 Type = lua_type(L, IndexInStack);
+        if (Type != LUA_TNIL)
+        {
+            if (Type != LUA_TBOOLEAN)
+            {
+                ErrorMsg = FString::Printf(TEXT("bool needed but got %s"), UTF8_TO_TCHAR(lua_typename(L, Type)));
+                return false;
+            }
+        }
+        return true;
+    };
+#endif
 };
 
 /**
@@ -144,13 +269,12 @@ class FObjectPropertyDesc : public FPropertyDesc
 {
 public:
     explicit FObjectPropertyDesc(FProperty *InProperty, bool bSoftObject)
-        : FPropertyDesc(InProperty), MetaClass(nullptr)
+        : FPropertyDesc(InProperty), MetaClass(nullptr), IsSoftObject(bSoftObject)
     {
         if (ObjectBaseProperty->PropertyClass->IsChildOf(UClass::StaticClass()))
         {
             MetaClass = bSoftObject ? (((FSoftClassProperty*)Property)->MetaClass) : ((FClassProperty*)Property)->MetaClass;
         }
-        RegisterClass(*GLuaCxt, MetaClass ? MetaClass : ObjectBaseProperty->PropertyClass);     // register meta/property class first
     }
 
     virtual bool CopyBack(lua_State *L, int32 SrcIndexInStack, void *DestContainerPtr) override
@@ -174,13 +298,16 @@ public:
 
     virtual bool CopyBack(lua_State *L, void *SrcContainerPtr, int32 DestIndexInStack) override
     {
-        void **Userdata = (void**)GetUserdata(L, DestIndexInStack);
-        if (Userdata && IsOutParameter())
-        {
-            *Userdata = ObjectBaseProperty->GetObjectPropertyValue(Property->ContainerPtrToValuePtr<void>(SrcContainerPtr));
-            return true;
-        }
-        return false;
+        if (!IsOutParameter())
+            return false;
+
+        bool bTwoLvlPtr;
+        void** Userdata = (void**)UnLua::LowLevel::GetUserdata(L, DestIndexInStack, &bTwoLvlPtr);
+        if (!bTwoLvlPtr || !Userdata)
+            return false;
+
+        *Userdata = ObjectBaseProperty->GetObjectPropertyValue(Property->ContainerPtrToValuePtr<void>(SrcContainerPtr));
+        return true;
     }
 
     virtual bool CopyBack(void *Dest, const void *Src) override
@@ -201,74 +328,132 @@ public:
         }
         else
         {
-            UnLua::PushUObject(L, ObjectBaseProperty->GetObjectPropertyValue(ValuePtr));
+            if (IsSoftObject)
+            {
+                UnLua::PushUObject(L, SoftObjectProperty->GetObjectPropertyValue(ValuePtr));
+            }
+            else
+            {
+                UnLua::PushUObject(L, ObjectBaseProperty->GetObjectPropertyValue(ValuePtr));
+            }
         }
     }
 
     virtual bool SetValueInternal(lua_State *L, void *ValuePtr, int32 IndexInStack, bool bCopyValue) const override
     {
+        auto Object = UnLua::GetUObject(L, IndexInStack, false);
+        if (UnLua::LowLevel::IsReleasedPtr(Object))
+        {
+            UNLUA_LOGWARNING(L, LogUnLua, Warning, TEXT("attempt to set property %s with released object"), *GetName());
+            Object = nullptr;
+        }
+
         if (MetaClass)
         {
-            UClass *Value = Cast<UClass>(UnLua::GetUObject(L, IndexInStack));
-            if (Value && !Value->IsChildOf(MetaClass))
+            UClass *Class = Cast<UClass>(Object);
+            if (Class && !Class->IsChildOf(MetaClass))
             {
-                Value = nullptr;
+                Class = nullptr;
             }
-            ObjectBaseProperty->SetObjectPropertyValue(ValuePtr, Value);
+            ObjectBaseProperty->SetObjectPropertyValue(ValuePtr, Object);
         }
         else
         {
-            ObjectBaseProperty->SetObjectPropertyValue(ValuePtr, UnLua::GetUObject(L, IndexInStack));
+#if ENABLE_TYPE_CHECK == 1
+            if (Object)
+            {
+                if (!Object->GetClass()->IsChildOf(ObjectBaseProperty->PropertyClass))
+                {
+                    UNLUA_LOGERROR(L, LogUnLua, Warning, TEXT("Invalid value type : property.type=%s, value.type=%s"), *ObjectBaseProperty->PropertyClass->GetName(), *Object->GetClass()->GetName());
+                }
+            }
+#endif
+            ObjectBaseProperty->SetObjectPropertyValue(ValuePtr, Object);
         }
         return true;
     }
 
+#if ENABLE_TYPE_CHECK == 1
+    virtual bool CheckPropertyType(lua_State* L, int32 IndexInStack, FString& ErrorMsg, void* UserData)
+    {
+        UnLua::FAutoStack AutoStack(L);
+        UObject* Object = UnLua::GetUObject(L, IndexInStack);
+        if (Object)
+        {
+            if (MetaClass)
+            {
+                UClass* Class = Cast<UClass>(Object);
+                if (Class && !Class->IsChildOf(MetaClass))
+                {
+                    ErrorMsg = FString::Printf(TEXT("class %s needed but got %s"), *MetaClass->GetName(), *Class->GetName());
+                    return false;
+                }
+            }
+            else
+            {
+                UClass* Class = Object->GetClass();
+                if (Class && !Class->IsChildOf(ObjectBaseProperty->PropertyClass))
+                {
+                    ErrorMsg = FString::Printf(TEXT("object %s needed but got %s"), *ObjectBaseProperty->PropertyClass->GetName(), *Class->GetName());
+                    return false;
+                }
+            }
+        }
+
+        return true;
+    };
+#endif
+
 private:
     UClass *MetaClass;
+    bool IsSoftObject;
 };
 
 /**
- * Soft object property descriptor
+ * FSoftObject property descriptor
  */
-class FSoftObjectPropertyDesc : public FStructPropertyDesc
+class FSoftObjectPropertyDesc : public FPropertyDesc
 {
 public:
-    FSoftObjectPropertyDesc(FProperty *InProperty)
-        : FStructPropertyDesc(InProperty)
+    explicit FSoftObjectPropertyDesc(FProperty* InProperty)
+        : FPropertyDesc(InProperty)
     {
-        UClass *Class = SoftObjectProperty->PropertyClass->IsChildOf(UClass::StaticClass()) ? ((FSoftClassProperty*)SoftObjectProperty)->MetaClass : SoftObjectProperty->PropertyClass;
-        RegisterClass(*GLuaCxt, Class);
     }
 
-    virtual bool CopyBack(lua_State *L, int32 SrcIndexInStack, void *DestContainerPtr) override
+    ~FSoftObjectPropertyDesc()
     {
-        FSoftObjectPtr *Src = (FSoftObjectPtr*)GetCppInstanceFast(L, SrcIndexInStack);
-        return CopyBack(Property->ContainerPtrToValuePtr<void>(DestContainerPtr), Src);
+        // release element property descriptor
     }
 
-    virtual bool CopyBack(lua_State *L, void *SrcContainerPtr, int32 DestIndexInStack) override
+    virtual bool CopyBack(lua_State* L, int32 SrcIndexInStack, void* DestContainerPtr) override
     {
-        FSoftObjectPtr *Dest = (FSoftObjectPtr*)GetCppInstanceFast(L, DestIndexInStack);
-        return CopyBack(Dest, Property->ContainerPtrToValuePtr<void>(SrcContainerPtr));
+        void* Value = GetCppInstanceFast(L, SrcIndexInStack);
+        return Value ? CopyBack(Property->ContainerPtrToValuePtr<void>(DestContainerPtr), Value) : false;
     }
 
-    virtual bool CopyBack(void *Dest, const void *Src) override
+    virtual bool CopyBack(lua_State* L, void* SrcContainerPtr, int32 DestIndexInStack) override
+    {
+        void* Value = GetCppInstanceFast(L, DestIndexInStack);
+        return Value ? CopyBack(Value, Property->ContainerPtrToValuePtr<void>(SrcContainerPtr)) : false;
+    }
+
+    virtual bool CopyBack(void* Dest, const void* Src) override
     {
         if (Dest && Src && IsOutParameter())
         {
-            SoftObjectProperty->CopySingleValue(Dest, Src);
+            FMemory::Memcpy(Dest, Src, Property->GetSize());        // shallow copy is enough
             return true;
         }
         return false;
     }
 
-    virtual void GetValueInternal(lua_State *L, const void *ValuePtr, bool bCreateCopy) const override
+    virtual void GetValueInternal(lua_State* L, const void* ValuePtr, bool bCreateCopy) const override
     {
         if (bCreateCopy)
         {
-            void *Userdata = NewUserdataWithPadding(L, sizeof(FSoftObjectPtr), "FSoftObjectPtr");
-            SoftObjectProperty->InitializeValue(Userdata);
-            SoftObjectProperty->CopySingleValue(Userdata, ValuePtr);
+            void* Userdata = NewUserdataWithPadding(L, Property->GetSize(), "FSoftObjectPtr", 0);
+            Property->InitializeValue(Userdata);
+            Property->CopySingleValue(Userdata, ValuePtr);
         }
         else
         {
@@ -278,34 +463,68 @@ public:
             }
             else
             {
-                UnLua::PushPointer(L, (void*)ValuePtr, "FSoftObjectPtr", bFirstPropOfScriptStruct);
+                UnLua::PushPointer(L, (void*)ValuePtr, "FSoftObjectPtr", false);
             }
         }
     }
 
-    virtual bool SetValueInternal(lua_State *L, void *ValuePtr, int32 IndexInStack, bool bCopyValue) const override
+    virtual bool SetValueInternal(lua_State* L, void* ValuePtr, int32 IndexInStack, bool bCopyValue) const override
     {
-        int32 Type = lua_type(L, IndexInStack);
-        switch (Type)
+        void* Value = GetCppInstanceFast(L, IndexInStack);
+        if (Value)
         {
-        case LUA_TSTRING:
+            if (!bCopyValue && Property->HasAnyPropertyFlags(CPF_OutParm))
             {
-                FSoftObjectPtr SoftObject(FSoftObjectPath(ANSI_TO_TCHAR(lua_tostring(L, IndexInStack))));
-                SoftObjectProperty->CopySingleValue(ValuePtr, &SoftObject);
+                FMemory::Memcpy(ValuePtr, Value, Property->GetSize());           // shallow copy
+                return false;
             }
-            break;
-        case LUA_TUSERDATA:
+            else
             {
-                FSoftObjectPtr *Value = (FSoftObjectPtr*)GetCppInstanceFast(L, IndexInStack);
-                if (Value)
-                {
-                    SoftObjectProperty->SetPropertyValue(ValuePtr, *Value);
-                }
+                Property->CopySingleValue(ValuePtr, Value);
             }
-            break;
         }
         return true;
     }
+
+#if ENABLE_TYPE_CHECK == 1
+    virtual bool CheckPropertyType(lua_State* L, int32 IndexInStack, FString& ErrorMsg, void* UserData)
+    {
+        UnLua::FAutoStack AutoStack(L);
+
+        int32 Type = lua_type(L, IndexInStack);
+        if (Type != LUA_TNIL)
+        {
+            if (Type != LUA_TUSERDATA)
+            {
+                ErrorMsg = FString::Printf(TEXT("userdata is needed but got %s"), UTF8_TO_TCHAR(lua_typename(L, Type)));
+                return false;
+            }
+
+            if (1 != lua_getmetatable(L, IndexInStack))
+            {
+                ErrorMsg = FString::Printf(TEXT("metatable of userdata is needed but got nil"));
+                return false;
+            }
+
+            lua_pushstring(L, "__name");
+            lua_rawget(L, -2);
+            FString MetatableName = lua_tostring(L, -1);
+            if (MetatableName.IsEmpty())
+            {
+                ErrorMsg = FString::Printf(TEXT("metatable name of userdata needed but got nil"));
+                return false;
+            }
+
+            if (!MetatableName.Equals("FSoftObjectPtr"))
+            {
+                ErrorMsg = FString::Printf(TEXT("metatable name of userdata FSoftObjectPtr needed but got %s"), *MetatableName);
+                return false;
+            }
+        }
+
+        return true;
+    };
+#endif
 };
 
 /**
@@ -317,7 +536,6 @@ public:
     explicit FInterfacePropertyDesc(FProperty *InProperty)
         : FPropertyDesc(InProperty)
     {
-        RegisterClass(*GLuaCxt, InterfaceProperty->InterfaceClass);         // register interface class first
     }
 
     virtual void GetValueInternal(lua_State *L, const void *ValuePtr, bool bCreateCopy) const override
@@ -341,6 +559,27 @@ public:
         Interface->SetInterface(Value ? Value->GetInterfaceAddress(InterfaceProperty->InterfaceClass) : nullptr);
         return true;
     }
+
+#if ENABLE_TYPE_CHECK == 1
+    virtual bool CheckPropertyType(lua_State* L, int32 IndexInStack, FString& ErrorMsg, void* UserData)
+    {
+        UnLua::FAutoStack AutoStack(L);
+
+        UObject* Object = UnLua::GetUObject(L, IndexInStack);
+        if (Object)
+        {
+            UClass* Class = Object->GetClass();
+            if ((Class)
+                && (!Class->ImplementsInterface(InterfaceProperty->InterfaceClass)))
+            {
+                ErrorMsg = FString::Printf(TEXT("implements of interface %s is needed but got nil for object %s"), *InterfaceProperty->InterfaceClass->GetName(), *Class->GetName());
+                return false;
+            }
+        }
+
+        return true;
+    };
+#endif
 };
 
 /**
@@ -365,9 +604,26 @@ public:
 
     virtual bool SetValueInternal(lua_State *L, void *ValuePtr, int32 IndexInStack, bool bCopyValue) const override
     {
-        NameProperty->SetPropertyValue(ValuePtr, FName(lua_tostring(L, IndexInStack)));
+        NameProperty->SetPropertyValue(ValuePtr, FName(UTF8_TO_TCHAR(lua_tostring(L, IndexInStack))));
         return true;
     }
+
+#if ENABLE_TYPE_CHECK == 1
+    virtual bool CheckPropertyType(lua_State* L, int32 IndexInStack, FString& ErrorMsg, void* UserData)
+    {
+        int32 Type = lua_type(L, IndexInStack);
+        if (Type != LUA_TNIL)
+        {
+            if (Type != LUA_TSTRING && Type != LUA_TNUMBER)
+            {
+                ErrorMsg = FString::Printf(TEXT("string needed but got %s"), UTF8_TO_TCHAR(lua_typename(L, Type)));
+                return false;
+            }
+        }
+
+        return true;
+    };
+#endif
 };
 
 /**
@@ -395,6 +651,23 @@ public:
         StringProperty->SetPropertyValue(ValuePtr, UTF8_TO_TCHAR(lua_tostring(L, IndexInStack)));
         return true;
     }
+
+#if ENABLE_TYPE_CHECK == 1
+    virtual bool CheckPropertyType(lua_State* L, int32 IndexInStack, FString& ErrorMsg, void* UserData)
+    {
+        int32 Type = lua_type(L, IndexInStack);
+        if (Type != LUA_TNIL)
+        {
+            if (Type != LUA_TSTRING && Type != LUA_TNUMBER)
+            {
+                ErrorMsg = FString::Printf(TEXT("string needed but got %s"), UTF8_TO_TCHAR(lua_typename(L, Type)));
+                return false;
+            }
+        }
+
+        return true;
+    };
+#endif
 };
 
 /**
@@ -403,9 +676,9 @@ public:
 class FTextPropertyDesc : public FPropertyDesc
 {
 public:
-    explicit FTextPropertyDesc(FProperty *InProperty) : FPropertyDesc(InProperty) {}
+    explicit FTextPropertyDesc(FProperty* InProperty) : FPropertyDesc(InProperty) {}
 
-    virtual void GetValueInternal(lua_State *L, const void *ValuePtr, bool bCreateCopy) const override
+    virtual void GetValueInternal(lua_State* L, const void* ValuePtr, bool bCreateCopy) const override
     {
         if (Property->ArrayDim > 1)
         {
@@ -413,15 +686,46 @@ public:
         }
         else
         {
+#if UNLUA_ENABLE_FTEXT
+            const auto Text = TextProperty->GetPropertyValue(ValuePtr);
+            const auto Userdata = NewTypedUserdata(L, FText);
+            const auto NewTextPtr = new(Userdata) FText;
+            *NewTextPtr = Text;
+#else
             lua_pushstring(L, TCHAR_TO_UTF8(*TextProperty->GetPropertyValue(ValuePtr).ToString()));
+#endif
         }
     }
 
-    virtual bool SetValueInternal(lua_State *L, void *ValuePtr, int32 IndexInStack, bool bCopyValue) const override
+    virtual bool SetValueInternal(lua_State* L, void* ValuePtr, int32 IndexInStack, bool bCopyValue) const override
     {
+#if UNLUA_ENABLE_FTEXT
+        TextProperty->SetPropertyValue(ValuePtr, *(FText*)GetCppInstanceFast(L, IndexInStack));
+#else
         TextProperty->SetPropertyValue(ValuePtr, FText::FromString(UTF8_TO_TCHAR(lua_tostring(L, IndexInStack))));
+#endif
         return true;
     }
+
+#if ENABLE_TYPE_CHECK == 1
+    virtual bool CheckPropertyType(lua_State* L, int32 IndexInStack, FString& ErrorMsg, void* UserData)
+    {
+        const auto Type = lua_type(L, IndexInStack);
+#if UNLUA_ENABLE_FTEXT
+        if (Type != LUA_TUSERDATA)
+        {
+            ErrorMsg = FString::Printf(TEXT("userdata is needed but got %s"), UTF8_TO_TCHAR(lua_typename(L, Type)));
+            return false;
+        }
+        return true;        
+#else
+        if (Type == LUA_TNIL || (Type == LUA_TSTRING || Type == LUA_TNUMBER))
+            return true;
+        ErrorMsg = FString::Printf(TEXT("string needed but got %s"), UTF8_TO_TCHAR(lua_typename(L, Type)));
+        return false;
+#endif
+    };
+#endif
 };
 
 /**
@@ -433,11 +737,6 @@ public:
     explicit FArrayPropertyDesc(FProperty *InProperty)
         : FPropertyDesc(InProperty), InnerProperty(FPropertyDesc::Create(ArrayProperty->Inner))
     {}
-
-    ~FArrayPropertyDesc()
-    {
-        InnerProperty.Reset();                                              // release inner property descriptor
-    }
 
     virtual bool CopyBack(lua_State *L, int32 SrcIndexInStack, void *DestContainerPtr) override
     {
@@ -464,23 +763,18 @@ public:
 
     virtual void GetValueInternal(lua_State *L, const void *ValuePtr, bool bCreateCopy) const override
     {
+        const auto& Registry = UnLua::FLuaEnv::FindEnvChecked(L).GetContainerRegistry();
+        FScriptArray *ScriptArray;
         if (bCreateCopy)
         {
-            FScriptArray *ScriptArray = new FScriptArray;
-            //ArrayProperty->InitializeValue(ScriptArray);
+            const auto LuaArray = Registry->NewArray(L, InnerProperty, FLuaArray::OwnedBySelf); 
+            ScriptArray = LuaArray->GetContainerPtr();
             ArrayProperty->CopyCompleteValue(ScriptArray, ValuePtr);
-            void *Userdata = NewScriptContainer(L, FScriptContainerDesc::Array);
-            new(Userdata) FLuaArray(ScriptArray, InnerProperty, FLuaArray::OwnedBySelf);
         }
         else
         {
-            FScriptArray *ScriptArray = (FScriptArray*)(&ArrayProperty->GetPropertyValue(ValuePtr));
-            void *Userdata = CacheScriptContainer(L, ScriptArray, FScriptContainerDesc::Array);
-            if (Userdata)
-            {
-                FLuaArray *LuaArray = new(Userdata) FLuaArray(ScriptArray, (TLuaContainerInterface<FLuaArray>*)this, FLuaArray::OwnedByOther);
-                ((TLuaContainerInterface<FLuaArray>*)this)->AddContainer(LuaArray);
-            }
+            ScriptArray = (FScriptArray*)(&ArrayProperty->GetPropertyValue(ValuePtr));
+            Registry->FindOrAdd(L, ScriptArray, InnerProperty);
         }
     }
 
@@ -496,17 +790,33 @@ public:
         }
         else if (Type == LUA_TUSERDATA)
         {
-            FScriptArray *Src = (FScriptArray*)GetScriptContainer(L, IndexInStack);
+            FLuaArray* Src = (FLuaArray*)lua_touserdata(L, IndexInStack);
             if (Src)
             {
                 if (!bCopyValue && Property->HasAnyPropertyFlags(CPF_OutParm))
                 {
-                    FMemory::Memcpy(ValuePtr, Src, sizeof(FScriptArray));                   // shallow copy
+                    if (Src->ElementSize < ArrayProperty->Inner->ElementSize)
+                    {
+                        FScriptArrayHelper Helper(ArrayProperty, ValuePtr);
+                        if (Src->Num() > 0)
+                        {
+                            Helper.AddValues(Src->Num());
+                            for (int32 ArrayIndex = 0; ArrayIndex < Src->Num(); ArrayIndex++)
+                            {
+                                void* Dst = Helper.GetRawPtr(ArrayIndex);
+                                Src->Get(ArrayIndex, Dst);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        FMemory::Memcpy(ValuePtr, Src->ScriptArray, sizeof(FScriptArray)); // shallow copy
+                    }
                     return false;
                 }
                 else
                 {
-                    ArrayProperty->CopyCompleteValue(ValuePtr, Src);
+                    ArrayProperty->CopyCompleteValue(ValuePtr, Src->ScriptArray);
                     //ArrayProperty->SetPropertyValue(ValuePtr, *LuaArray->ScriptArray);    // copy constructor of FScriptArray doesn't work
                 }
             }
@@ -514,22 +824,61 @@ public:
         return true;
     }
 
+#if ENABLE_TYPE_CHECK == 1
+    virtual bool CheckPropertyType(lua_State* L, int32 IndexInStack, FString& ErrorMsg, void* UserData)
+    {
+        UnLua::FAutoStack AutoStack(L);
+
+        int32 Type = lua_type(L, IndexInStack);
+        if (Type != LUA_TNIL)
+        {
+            if ((Type != LUA_TTABLE)
+                && (Type != LUA_TUSERDATA))
+            {
+                ErrorMsg = FString::Printf(TEXT("table or userdata needed but got %s"), UTF8_TO_TCHAR(lua_typename(L, Type)));
+                return false;
+            }
+
+            if (Type == LUA_TUSERDATA)
+            {
+                int32 RetValue = lua_getmetatable(L, IndexInStack);
+                if (RetValue != 1)
+                {
+                    ErrorMsg = FString::Printf(TEXT("metatable of userdata needed but got nil"));
+                    return false;
+                }
+
+                lua_pushstring(L, "__name");
+                lua_rawget(L, -2);
+                FString MetatableName = lua_tostring(L, -1);
+                if (MetatableName.IsEmpty() || !MetatableName.Equals("TArray"))
+                {
+                    ErrorMsg = FString::Printf(TEXT("metatable name of userdata TArray needed but got %s"), *MetatableName);
+                    return false;
+                }
+            }
+        }
+
+        return true;
+    };
+#endif
+
     // interfaces from 'TLuaContainerInterface<FLuaArray>'
     virtual TSharedPtr<UnLua::ITypeInterface> GetInnerInterface() const override { return InnerProperty; }
     virtual TSharedPtr<UnLua::ITypeInterface> GetExtraInterface() const override { return TSharedPtr<UnLua::ITypeInterface>(); }
-
     static bool FillArray(lua_State *L, void *Userdata)
     {
         FLuaArray *Array = (FLuaArray*)Userdata;
         int32 Index = Array->AddDefaulted();
         uint8 *Data = Array->GetData(Index);
-        Array->Inner->Write(L, Data, -1);
+        Array->Inner->WriteValue_InContainer(L, Data, -1);
         return true;
     }
 
 private:
     TSharedPtr<UnLua::ITypeInterface> InnerProperty;
 };
+
 
 /**
  * TMap property descriptor
@@ -540,12 +889,6 @@ public:
     explicit FMapPropertyDesc(FProperty *InProperty)
         : FPropertyDesc(InProperty), KeyProperty(FPropertyDesc::Create(MapProperty->KeyProp)), ValueProperty(FPropertyDesc::Create(MapProperty->ValueProp))
     {}
-
-    ~FMapPropertyDesc()
-    {
-        KeyProperty.Reset();                // release key property descriptor
-        ValueProperty.Reset();              // release value property descriptor
-    }
 
     virtual bool CopyBack(lua_State *L, int32 SrcIndexInStack, void *DestContainerPtr) override
     {
@@ -572,23 +915,18 @@ public:
 
     virtual void GetValueInternal(lua_State *L, const void *ValuePtr, bool bCreateCopy) const override
     {
+        const auto& Registry = UnLua::FLuaEnv::FindEnvChecked(L).GetContainerRegistry();
+        FScriptMap *ScriptMap;
         if (bCreateCopy)
         {
-            FScriptMap *ScriptMap = new FScriptMap;
-            //MapProperty->InitializeValue(ScriptMap);
+            const auto LuaMap = Registry->NewMap(L, KeyProperty, ValueProperty, FLuaMap::OwnedBySelf);
+            ScriptMap = LuaMap->GetContainerPtr();
             MapProperty->CopyCompleteValue(ScriptMap, ValuePtr);
-            void *Userdata = NewScriptContainer(L, FScriptContainerDesc::Map);
-            new(Userdata) FLuaMap(ScriptMap, KeyProperty, ValueProperty, FLuaMap::OwnedBySelf);
         }
         else
         {
-            FScriptMap *ScriptMap = (FScriptMap*)(&MapProperty->GetPropertyValue(ValuePtr));
-            void *Userdata = CacheScriptContainer(L, ScriptMap, FScriptContainerDesc::Map);
-            if (Userdata)
-            {
-                FLuaMap *LuaMap = new(Userdata) FLuaMap(ScriptMap, (TLuaContainerInterface<FLuaMap>*)this, FLuaMap::OwnedByOther);
-                ((TLuaContainerInterface<FLuaMap>*)this)->AddContainer(LuaMap);
-            }
+            ScriptMap = (FScriptMap*)&MapProperty->GetPropertyValue(ValuePtr);
+            Registry->FindOrAdd(L, ScriptMap, KeyProperty, ValueProperty);
         }
     }
 
@@ -621,18 +959,56 @@ public:
         return true;
     }
 
+#if ENABLE_TYPE_CHECK == 1
+    virtual bool CheckPropertyType(lua_State* L, int32 IndexInStack, FString& ErrorMsg, void* UserData)
+    {
+        UnLua::FAutoStack AutoStack(L);
+
+        int32 Type = lua_type(L, IndexInStack);
+        if (Type != LUA_TNIL)
+        {
+            if ((Type != LUA_TTABLE)
+                && (Type != LUA_TUSERDATA))
+            {
+                ErrorMsg = FString::Printf(TEXT("table or userdata needed but got %s"), UTF8_TO_TCHAR(lua_typename(L, Type)));
+                return false;
+            }
+
+            if (Type == LUA_TUSERDATA)
+            {
+                int32 RetValue = lua_getmetatable(L, IndexInStack);
+                if (RetValue != 1)
+                {
+                    ErrorMsg = FString::Printf(TEXT("metatable of userdata needed but got nil"));
+                    return false;
+                }
+
+                lua_pushstring(L, "__name");
+                lua_rawget(L, -2);
+                FString MetatableName = lua_tostring(L, -1);
+                if (MetatableName.IsEmpty() || !MetatableName.Equals("TMap"))
+                {
+                    ErrorMsg = FString::Printf(TEXT("metatable name of userdata TMap needed but got %s"), *MetatableName);
+                    return false;
+                }
+            }
+        }
+
+        return true;
+    };
+#endif
+
     // interfaces from 'TLuaContainerInterface<FLuaMap>'
     virtual TSharedPtr<UnLua::ITypeInterface> GetInnerInterface() const override { return KeyProperty; }
     virtual TSharedPtr<UnLua::ITypeInterface> GetExtraInterface() const override { return ValueProperty; }
-
     static bool FillMap(lua_State *L, void *Userdata)
     {
         FLuaMap *Map = (FLuaMap*)Userdata;
         void *ValueCache = (uint8*)Map->ElementCache + Map->MapLayout.ValueOffset;
         Map->KeyInterface->Initialize(Map->ElementCache);
         Map->ValueInterface->Initialize(ValueCache);
-        Map->KeyInterface->Write(L, Map->ElementCache, -2);
-        Map->ValueInterface->Write(L, Map->ValueInterface->GetOffset() > 0 ? Map->ElementCache : ValueCache, -1);
+        Map->KeyInterface->WriteValue_InContainer(L, Map->ElementCache, -2);
+        Map->ValueInterface->WriteValue_InContainer(L, Map->ValueInterface->GetOffset() > 0 ? Map->ElementCache : ValueCache, -1);
         Map->Add(Map->ElementCache, ValueCache);
         return true;
     }
@@ -651,11 +1027,6 @@ public:
     explicit FSetPropertyDesc(FProperty *InProperty)
         : FPropertyDesc(InProperty), InnerProperty(FPropertyDesc::Create(SetProperty->ElementProp))
     {}
-
-    ~FSetPropertyDesc()
-    {
-        InnerProperty.Reset();                                                  // release element property descriptor
-    }
 
     virtual bool CopyBack(lua_State *L, int32 SrcIndexInStack, void *DestContainerPtr) override
     {
@@ -682,23 +1053,18 @@ public:
 
     virtual void GetValueInternal(lua_State *L, const void *ValuePtr, bool bCreateCopy) const override
     {
+        const auto& Registry = UnLua::FLuaEnv::FindEnvChecked(L).GetContainerRegistry();
+        FScriptSet *ScriptSet;
         if (bCreateCopy)
         {
-            FScriptSet *ScriptSet = new FScriptSet;
-            //SetProperty->InitializeValue(ScriptSet);
+            const auto LuaSet = Registry->NewSet(L, InnerProperty, FLuaSet::OwnedBySelf); 
+            ScriptSet = LuaSet->GetContainerPtr();
             SetProperty->CopyCompleteValue(ScriptSet, ValuePtr);
-            void *Userdata = NewScriptContainer(L, FScriptContainerDesc::Set);
-            new(Userdata) FLuaSet(ScriptSet, InnerProperty, FLuaSet::OwnedBySelf);
         }
         else
         {
-            FScriptSet *ScriptSet = (FScriptSet*)(&SetProperty->GetPropertyValue(ValuePtr));
-            void *Userdata = CacheScriptContainer(L, ScriptSet, FScriptContainerDesc::Set);
-            if (Userdata)
-            {
-                FLuaSet *LuaSet = new(Userdata) FLuaSet(ScriptSet, (TLuaContainerInterface<FLuaSet>*)this, FLuaSet::OwnedByOther);
-                ((TLuaContainerInterface<FLuaSet>*)this)->AddContainer(LuaSet);
-            }
+            ScriptSet = (FScriptSet*)(&SetProperty->GetPropertyValue(ValuePtr));
+            Registry->FindOrAdd(L, ScriptSet, InnerProperty);
         }
     }
 
@@ -731,15 +1097,53 @@ public:
         return true;
     }
 
+#if ENABLE_TYPE_CHECK == 1
+    virtual bool CheckPropertyType(lua_State* L, int32 IndexInStack, FString& ErrorMsg, void* UserData)
+    {
+        UnLua::FAutoStack AutoStack(L);
+
+        int32 Type = lua_type(L, IndexInStack);
+        if (Type != LUA_TNIL)
+        {
+            if ((Type != LUA_TTABLE)
+                && (Type != LUA_TUSERDATA))
+            {
+                ErrorMsg = FString::Printf(TEXT("table or userdata needed but got %s"), UTF8_TO_TCHAR(lua_typename(L, Type)));
+                return false;
+            }
+
+            if (Type == LUA_TUSERDATA)
+            {
+                int32 RetValue = lua_getmetatable(L, IndexInStack);
+                if (RetValue != 1)
+                {
+                    ErrorMsg = FString::Printf(TEXT("metatable of userdata needed but got nil"));
+                    return false;
+                }
+
+                lua_pushstring(L, "__name");
+                lua_rawget(L, -2);
+                FString MetatableName = lua_tostring(L, -1);
+                if (MetatableName.IsEmpty() || !MetatableName.Equals("TSet"))
+                {
+                    ErrorMsg = FString::Printf(TEXT("metatable name of userdata TSet needed but got %s"), *MetatableName);
+                    return false;
+                }
+            }
+        }
+
+        return true;
+    };
+#endif
+
     // interfaces from 'TLuaContainerInterface<FLuaSet>'
     virtual TSharedPtr<UnLua::ITypeInterface> GetInnerInterface() const override { return InnerProperty; }
     virtual TSharedPtr<UnLua::ITypeInterface> GetExtraInterface() const override { return TSharedPtr<UnLua::ITypeInterface>(); }
-
     static bool FillSet(lua_State *L, void *Userdata)
     {
         FLuaSet *Set = (FLuaSet*)Userdata;
         Set->ElementInterface->Initialize(Set->ElementCache);
-        Set->ElementInterface->Write(L, Set->ElementCache, -1);
+        Set->ElementInterface->WriteValue_InContainer(L, Set->ElementCache, -1);
         Set->Add(Set->ElementCache);
         return true;
     }
@@ -748,6 +1152,28 @@ private:
     TSharedPtr<UnLua::ITypeInterface> InnerProperty;
 };
 
+void FPropertyDesc::SetPropertyType(int8 Type)
+{
+    PropertyType = Type;
+}
+
+int8 FPropertyDesc::GetPropertyType()
+{
+    return PropertyType;
+}
+
+class FStructPropertyDesc : public FPropertyDesc
+{
+public:
+	explicit FStructPropertyDesc(FProperty* InProperty)
+		: FPropertyDesc(InProperty), bFirstPropOfScriptStruct(GetPropertyOuter(Property)->IsA<UScriptStruct>() && Property->GetOffset_ForInternal() == 0)
+	{}
+
+protected:
+	bool bFirstPropOfScriptStruct;
+};
+
+
 /**
  * ScriptStruct property descriptor
  */
@@ -755,20 +1181,17 @@ class FScriptStructPropertyDesc : public FStructPropertyDesc
 {
 public:
     explicit FScriptStructPropertyDesc(FProperty *InProperty)
-        : FStructPropertyDesc(InProperty), StructName(*FString::Printf(TEXT("F%s"), *StructProperty->Struct->GetName()))
+        : FStructPropertyDesc(InProperty), StructName(*UnLua::LowLevel::GetMetatableName(StructProperty->Struct))
     {
-        FClassDesc *ClassDesc = RegisterClass(*GLuaCxt, StructProperty->Struct);    // register UScriptStruct first
-        StructSize = ClassDesc->GetSize();
-        UserdataPadding = ClassDesc->GetUserdataPadding();                          // padding size for userdata
+        const auto ScriptStruct = CastChecked<UScriptStruct>(StructProperty->Struct);
+        const auto CppStructOps = ScriptStruct->GetCppStructOps();
+        StructSize = CppStructOps ? CppStructOps->GetSize() : ScriptStruct->GetStructureSize();
+        UserdataPadding = UnLua::LowLevel::CalculateUserdataPadding(StructProperty->Struct);
     }
 
-    FScriptStructPropertyDesc(FProperty *InProperty, bool bDynamicallyCreated)
-        : FStructPropertyDesc(InProperty), StructName(*FString::Printf(TEXT("F%s"), *StructProperty->Struct->GetName()))
+    virtual int32 GetSize() const override
     {
-        FClassDesc *ClassDesc = RegisterClass(*GLuaCxt, StructProperty->Struct);
-        StructSize = ClassDesc->GetSize();
-        UserdataPadding = ClassDesc->GetUserdataPadding();
-        bFirstPropOfScriptStruct = false;
+        return StructSize;
     }
 
     virtual bool CopyBack(lua_State *L, int32 SrcIndexInStack, void *DestContainerPtr) override
@@ -787,8 +1210,7 @@ public:
     {
         if (Dest && Src && IsOutParameter())
         {
-            FMemory::Memcpy(Dest, Src, StructSize);        // shallow copy is enough
-            //StructProperty->CopySingleValue(Dest, Src);
+            StructProperty->CopySingleValue(Dest, Src);
             return true;
         }
         return false;
@@ -817,34 +1239,6 @@ public:
 
     virtual bool SetValueInternal(lua_State *L, void *ValuePtr, int32 IndexInStack, bool bCopyValue) const override
     {
-#if UE_BUILD_DEBUG
-        int32 Type = lua_type(L, IndexInStack);
-        if (Type == LUA_TUSERDATA)
-        {
-            int32 RetValue = lua_getmetatable(L, IndexInStack);
-            if (RetValue != 1)
-            {
-                UNLUA_LOGERROR(L, LogUnLua, Warning, TEXT("%s: Invalid meta table!"), ANSI_TO_TCHAR(__FUNCTION__));
-                return false;
-            }
-            lua_pushstring(L, "__name");
-            lua_rawget(L, -2);
-            const char *MetatableName = lua_tostring(L, -1);
-            if (FCStringAnsi::Strcmp(MetatableName, StructName.Get()))
-            {
-                FClassDesc *CurrentClassDesc = GReflectionRegistry.FindClass(MetatableName);
-                check(CurrentClassDesc);
-                UScriptStruct *ScriptStruct = CurrentClassDesc->AsScriptStruct();
-                if (!ScriptStruct || !ScriptStruct->IsChildOf(StructProperty->Struct))
-                {
-                    lua_pop(L, 2);
-                    UNLUA_LOGERROR(L, LogUnLua, Warning, TEXT("Mismatched meta table name, %s != %s"), ANSI_TO_TCHAR(StructName.Get()), ANSI_TO_TCHAR(MetatableName));
-                    return false;
-                }
-            }
-            lua_pop(L, 2);
-        }
-#endif
         void *Value = GetCppInstanceFast(L, IndexInStack);
         if (Value)
         {
@@ -861,8 +1255,55 @@ public:
         return true;
     }
 
+#if ENABLE_TYPE_CHECK == 1
+    virtual bool CheckPropertyType(lua_State* L, int32 IndexInStack, FString& ErrorMsg, void* UserData)
+    {
+        UnLua::FAutoStack AutoStack(L);
+        int32 Type = lua_type(L, IndexInStack);
+        if (Type != LUA_TNIL)
+        {
+            if (Type != LUA_TUSERDATA)
+            {
+                ErrorMsg = FString::Printf(TEXT("userdata needed but got %s"), UTF8_TO_TCHAR(lua_typename(L, Type)));
+                return false;
+            }
+            int32 RetValue = lua_getmetatable(L, IndexInStack);
+            if (RetValue != 1)
+            {
+                ErrorMsg = FString::Printf(TEXT("metatable of userdata needed but got nil"));
+                return false;
+            }
+
+            lua_pushstring(L, "__name");
+            lua_rawget(L, -2);
+            const char* MetatableName = lua_tostring(L, -1);
+            if (!MetatableName)
+            {
+                ErrorMsg = FString::Printf(TEXT("metatable name of userdata needed but got nil"));
+                return false;
+            }
+
+            FClassDesc* CurrentClassDesc = UnLua::FLuaEnv::FindEnv(L)->GetClassRegistry()->Find(MetatableName);
+            if (!CurrentClassDesc)
+            {
+                ErrorMsg = FString::Printf(TEXT("metatable of userdata needed in registry but got no found"));
+                return false;
+            }
+
+            UScriptStruct* ScriptStruct = CurrentClassDesc->AsScriptStruct();
+            if (!ScriptStruct || !ScriptStruct->IsChildOf(StructProperty->Struct))
+            {
+                ErrorMsg = FString::Printf(TEXT("struct %s needed but got %s"), *StructProperty->Struct->GetName(), ScriptStruct? *ScriptStruct->GetName(): TEXT("nil"));
+                return false;
+            }
+        }
+
+        return true;
+    };
+#endif
+
 private:
-    TStringConversion<TStringConvert<TCHAR, ANSICHAR>> StructName;
+    FTCHARToUTF8 StructName;
     int32 StructSize;
     uint8 UserdataPadding;
 };
@@ -875,16 +1316,68 @@ class FDelegatePropertyDesc : public FStructPropertyDesc
 public:
     explicit FDelegatePropertyDesc(FProperty *InProperty) : FStructPropertyDesc(InProperty) {}
 
+    virtual void ReadValue_InContainer(lua_State *L, const void *ContainerPtr, bool bCreateCopy) const override
+    {
+        if (UNLIKELY(!PropertyPtr.IsValid()))
+        {
+            UE_LOG(LogUnLua, Warning, TEXT("attempt to read invalid property '%s'"), *Name);
+            lua_pushnil(L);
+            return;
+        }
+
+        if (UnLua::LowLevel::IsReleasedPtr(ContainerPtr))
+        {
+            UE_LOG(LogUnLua, Warning, TEXT("attempt to read property '%s' on released object"), *Name);
+            lua_pushnil(L);
+            return;
+        }
+
+        const void* ValuePtr = Property->ContainerPtrToValuePtr<void>(ContainerPtr);
+        FScriptDelegate* ScriptDelegate = (FScriptDelegate*)DelegateProperty->GetPropertyValuePtr(ValuePtr);
+        UnLua::FLuaEnv::FindEnvChecked(L).GetDelegateRegistry()->Register(ScriptDelegate, DelegateProperty, ScriptDelegate->GetUObject());
+        GetValueInternal(L, ScriptDelegate, bCreateCopy);
+    }
+
+    virtual bool WriteValue_InContainer(lua_State *L, void *ContainerPtr, int32 IndexInStack, bool bCreateCopy) const override
+    {
+        if (UNLIKELY(!PropertyPtr.IsValid()))
+        {
+            UE_LOG(LogUnLua, Warning, TEXT("attempt to write invalid property '%s'"), *Name);
+            return false;
+        }
+
+        if (UnLua::LowLevel::IsReleasedPtr(ContainerPtr))
+        {
+            UE_LOG(LogUnLua, Warning, TEXT("attempt to write property '%s' on released object"), *Name);
+            return false;
+        }
+
+        auto DelegateRegistry = UnLua::FLuaEnv::FindEnvChecked(L).GetDelegateRegistry();
+        void* ValuePtr = Property->ContainerPtrToValuePtr<void>(ContainerPtr);
+        FScriptDelegate* ScriptDelegate = DelegateProperty->GetPropertyValuePtr(ValuePtr);
+
+        // https://github.com/Tencent/UnLua/issues/566
+        if (Property->GetOwner<UFunction>())
+        {
+            ValuePtr = DelegateRegistry->Register(ScriptDelegate, DelegateProperty);
+            const auto Ret = SetValueInternal(L, ValuePtr, IndexInStack, bCreateCopy);
+            *ScriptDelegate = *(FScriptDelegate*)ValuePtr;
+            return Ret;
+        }
+
+        DelegateRegistry->Register(ScriptDelegate, DelegateProperty, ScriptDelegate->GetUObject());
+        return SetValueInternal(L, ValuePtr, IndexInStack, bCreateCopy);
+    }
+
     virtual void GetValueInternal(lua_State *L, const void *ValuePtr, bool bCreateCopy) const override
     {
         if (Property->ArrayDim > 1)
-        {
+        {   
             PushDelegateArray(L, DelegateProperty, (void*)ValuePtr);
         }
         else
         {
             FScriptDelegate *ScriptDelegate = DelegateProperty->GetPropertyValuePtr((void*)ValuePtr);
-            FDelegateHelper::PreBind(ScriptDelegate, DelegateProperty);
             UnLua::PushPointer(L, ScriptDelegate, "FScriptDelegate", bFirstPropOfScriptStruct);
         }
     }
@@ -893,26 +1386,40 @@ public:
     {
         UObject *Object = nullptr;
         const void *CallbackFunction = nullptr;
+        if (lua_isfunction(L, IndexInStack))
+        {
+            FScriptDelegate *Delegate = DelegateProperty->GetPropertyValuePtr(ValuePtr);
+            UnLua::FLuaEnv::FindEnvChecked(L).GetDelegateRegistry()->Bind(L, IndexInStack, Delegate, Object);
+            return bCopyValue;
+        }
+
         int32 FuncIdxInTable = GetDelegateInfo(L, IndexInStack, Object, CallbackFunction);      // get target UObject and Lua function
         if (FuncIdxInTable != INDEX_NONE)
         {
-            FScriptDelegate *ScriptDelegate = DelegateProperty->GetPropertyValuePtr(ValuePtr);
-            FCallbackDesc Callback(Object->GetClass(), CallbackFunction);
-            FName FuncName = FDelegateHelper::GetBindedFunctionName(Callback);
-            if (FuncName == NAME_None)
+            FScriptDelegate *Delegate = DelegateProperty->GetPropertyValuePtr(ValuePtr);
+            lua_rawgeti(L, IndexInStack, FuncIdxInTable);
+            UnLua::FLuaEnv::FindEnvChecked(L).GetDelegateRegistry()->Bind(L, -1, Delegate, Object);
+            lua_pop(L, 1);
+        }
+        return bCopyValue;
+    }
+
+#if ENABLE_TYPE_CHECK == 1
+    virtual bool CheckPropertyType(lua_State* L, int32 IndexInStack, FString& ErrorMsg, void* UserData)
+    {
+        int32 Type = lua_type(L, IndexInStack);
+        if (Type != LUA_TNIL)
+        {
+            if (Type != LUA_TTABLE && Type != LUA_TFUNCTION)
             {
-                // no delegate function is created yet
-                lua_rawgeti(L, IndexInStack, FuncIdxInTable);
-                int32 CallbackRef = luaL_ref(L, LUA_REGISTRYINDEX);
-                FDelegateHelper::Bind(ScriptDelegate, DelegateProperty, Object, Callback, CallbackRef);
-            }
-            else
-            {
-                ScriptDelegate->BindUFunction(Object, FuncName);        // a delegate function is created already
+                ErrorMsg = FString::Printf(TEXT("table or function needed but got %s"), UTF8_TO_TCHAR(lua_typename(L, Type)));
+                return false;
             }
         }
+
         return true;
-    }
+    };
+#endif
 };
 
 /**
@@ -924,6 +1431,49 @@ class TMulticastDelegatePropertyDesc : public FStructPropertyDesc
 public:
     explicit TMulticastDelegatePropertyDesc(FProperty *InProperty) : FStructPropertyDesc(InProperty) {}
 
+    virtual void ReadValue_InContainer(lua_State *L, const void *ContainerPtr, bool bCreateCopy) const override 
+    {
+        if (UNLIKELY(!PropertyPtr.IsValid()))
+        {
+            UE_LOG(LogUnLua, Warning, TEXT("attempt to read invalid property '%s'"), *Name);
+            lua_pushnil(L);
+            return;
+        }
+
+        if (UnLua::LowLevel::IsReleasedPtr(ContainerPtr))
+        {
+            UE_LOG(LogUnLua, Warning, TEXT("attempt to read property '%s' on released object"), *Name);
+            lua_pushnil(L);
+            return;
+        }
+
+        void* ValuePtr = (void*)Property->ContainerPtrToValuePtr<void>(ContainerPtr);
+        UObject* Owner = Property->GetOwnerStruct()->IsA<UClass>() ? (UObject*)ContainerPtr : nullptr;
+        UnLua::FLuaEnv::FindEnvChecked(L).GetDelegateRegistry()->Register(ValuePtr, DelegateProperty, Owner);
+        GetValueInternal(L, ValuePtr, bCreateCopy);
+    }
+
+    virtual bool WriteValue_InContainer(lua_State *L, void *ContainerPtr, int32 IndexInStack, bool bCreateCopy) const override 
+    {
+        if (UNLIKELY(!PropertyPtr.IsValid()))
+        {
+            UE_LOG(LogUnLua, Warning, TEXT("attempt to write invalid property %s"), *Name);
+            lua_pushnil(L);
+            return false;
+        }
+
+        if (UNLIKELY(UnLua::LowLevel::IsReleasedPtr(ContainerPtr)))
+        {
+            UE_LOG(LogUnLua, Warning, TEXT("attempt to write property '%s' on released object"), *Name);
+            return false;
+        }
+
+        void* ValuePtr = Property->ContainerPtrToValuePtr<void>(ContainerPtr);
+        UObject* Owner = Property->GetOwnerStruct()->IsA<UClass>() ? (UObject*)ContainerPtr : nullptr;
+        UnLua::FLuaEnv::FindEnvChecked(L).GetDelegateRegistry()->Register(ValuePtr, DelegateProperty, Owner);
+        return SetValueInternal(L, ValuePtr, IndexInStack, bCreateCopy);
+    }
+
     virtual void GetValueInternal(lua_State *L, const void *ValuePtr, bool bCreateCopy) const override
     {
         if (Property->ArrayDim > 1)
@@ -933,7 +1483,6 @@ public:
         else
         {
             T *ScriptDelegate = (T*)ValuePtr;
-            FDelegateHelper::PreAdd(ScriptDelegate, MulticastDelegateProperty);
             UnLua::PushPointer(L, ScriptDelegate, TMulticastDelegateTraits<T>::GetName(), bFirstPropOfScriptStruct);
         }
     }
@@ -942,29 +1491,43 @@ public:
     {
         UObject *Object = nullptr;
         const void *CallbackFunction = nullptr;
+        if (lua_isfunction(L, IndexInStack))
+        {
+            FScriptDelegate *Delegate = DelegateProperty->GetPropertyValuePtr(ValuePtr);
+            UnLua::FLuaEnv::FindEnvChecked(L).GetDelegateRegistry()->Bind(L, IndexInStack, Delegate, Object);
+            return bCopyValue;
+        }
+        
         int32 FuncIdxInTable = GetDelegateInfo(L, IndexInStack, Object, CallbackFunction);      // get target UObject and Lua function
+
         if (FuncIdxInTable != INDEX_NONE)
         {
             T *ScriptDelegate = (T*)ValuePtr;
-            FCallbackDesc Callback(Object->GetClass(), CallbackFunction);
-            FName FuncName = FDelegateHelper::GetBindedFunctionName(Callback);
-            if (FuncName == NAME_None)
+            const auto Registry = UnLua::FLuaEnv::FindEnvChecked(L).GetDelegateRegistry();
+            Registry->Register(ScriptDelegate, MulticastDelegateProperty, Object);
+            lua_rawgeti(L, IndexInStack, FuncIdxInTable);
+            Registry->Add(L, -1, ScriptDelegate, Object);
+            lua_pop(L, 1);
+        }
+        return bCopyValue;
+    }
+
+#if ENABLE_TYPE_CHECK == 1
+    virtual bool CheckPropertyType(lua_State* L, int32 IndexInStack, FString& ErrorMsg, void* UserData)
+    {
+        int32 Type = lua_type(L, IndexInStack);
+        if (Type != LUA_TNIL)
+        {
+            if (Type != LUA_TTABLE && Type != LUA_TFUNCTION)
             {
-                // no delegate function is created yet
-                lua_rawgeti(L, IndexInStack, FuncIdxInTable);
-                int32 CallbackRef = luaL_ref(L, LUA_REGISTRYINDEX);
-                FDelegateHelper::Add(ScriptDelegate, MulticastDelegateProperty, Object, Callback, CallbackRef);
-            }
-            else
-            {
-                // a delegate function is created already
-                FScriptDelegate DynamicDelegate;
-                DynamicDelegate.BindUFunction(Object, FuncName);
-                TMulticastDelegateTraits<T>::AddDelegate(MulticastDelegateProperty, DynamicDelegate, ValuePtr);
+                ErrorMsg = FString::Printf(TEXT("table or function needed but got %s"), UTF8_TO_TCHAR(lua_typename(L, Type)));
+                return false;
             }
         }
+
         return true;
-    }
+    };
+#endif
 };
 
 
@@ -975,10 +1538,17 @@ FPropertyDesc* FPropertyDesc::Create(FProperty *InProperty)
 {
     // #lizard forgives
 
-    int32 Type = GetPropertyType(InProperty);
+    FPropertyDesc* PropertyDesc = nullptr;
+    int32 Type = ::GetPropertyType(InProperty);
     switch (Type)
     {
     case CPT_Byte:
+    {
+        const FByteProperty* TempByteProperty = CastField<FByteProperty>(InProperty);
+        if (TempByteProperty->Enum)
+        {
+        }
+    }
     case CPT_Int8:
     case CPT_Int16:
     case CPT_Int:
@@ -986,46 +1556,106 @@ FPropertyDesc* FPropertyDesc::Create(FProperty *InProperty)
     case CPT_UInt16:
     case CPT_UInt32:
     case CPT_UInt64:
-        return new FIntegerPropertyDesc(InProperty);
+        {
+		    PropertyDesc = new FIntegerPropertyDesc(InProperty);
+		    break;
+        }
     case CPT_Float:
     case CPT_Double:
-        return new FFloatPropertyDesc(InProperty);
+        {
+            PropertyDesc = new FFloatPropertyDesc(InProperty);
+            break;
+        }
     case CPT_Enum:
-        return new FEnumPropertyDesc(InProperty);
+        {
+            PropertyDesc = new FEnumPropertyDesc(InProperty);
+            break;
+        }
     case CPT_Bool:
-        return new FBoolPropertyDesc(InProperty);
+        {
+		    PropertyDesc = new FBoolPropertyDesc(InProperty);
+		    break;
+        }
     case CPT_ObjectReference:
     case CPT_WeakObjectReference:
     case CPT_LazyObjectReference:
-        return new FObjectPropertyDesc(InProperty, false);
+        {
+		    PropertyDesc = new FObjectPropertyDesc(InProperty, false);
+		    break;
+        }
     case CPT_SoftObjectReference:
-        return new FSoftObjectPropertyDesc(InProperty);
-    case CPT_Interface:
-        return new FInterfacePropertyDesc(InProperty);
+        {
+            PropertyDesc = new FSoftObjectPropertyDesc(InProperty);
+			//PropertyDesc = new FObjectPropertyDesc(InProperty, true);
+            break;
+        }
+	case CPT_Interface:
+        {
+            PropertyDesc = new FInterfacePropertyDesc(InProperty);
+            break;
+        }
     case CPT_Name:
-        return new FNamePropertyDesc(InProperty);
+        {
+            PropertyDesc = new FNamePropertyDesc(InProperty);
+            break;
+        }
+
     case CPT_String:
-        return new FStringPropertyDesc(InProperty);
+        {
+            PropertyDesc = new FStringPropertyDesc(InProperty);
+            break;
+        }
+
     case CPT_Text:
-        return new FTextPropertyDesc(InProperty);
+        {
+            PropertyDesc = new FTextPropertyDesc(InProperty);
+            break;
+        }
+
     case CPT_Array:
-        return new FArrayPropertyDesc(InProperty);
+        {
+            PropertyDesc = new FArrayPropertyDesc(InProperty);
+            break;
+        }
     case CPT_Map:
-        return new FMapPropertyDesc(InProperty);
+        {
+            PropertyDesc = new FMapPropertyDesc(InProperty);
+            break;
+        }
     case CPT_Set:
-        return new FSetPropertyDesc(InProperty);
+        {
+            PropertyDesc = new FSetPropertyDesc(InProperty);
+            break;
+        }
     case CPT_Struct:
-        return new FScriptStructPropertyDesc(InProperty);
+        {
+            PropertyDesc = new FScriptStructPropertyDesc(InProperty);
+            break;
+        }
     case CPT_Delegate:
-        return new FDelegatePropertyDesc(InProperty);
+        {
+            PropertyDesc = new FDelegatePropertyDesc(InProperty);
+            break;
+        }
     case CPT_MulticastDelegate:
-        return new TMulticastDelegatePropertyDesc<FMulticastScriptDelegate>(InProperty);
-#if ENGINE_MINOR_VERSION > 22
+        {
+            PropertyDesc = new TMulticastDelegatePropertyDesc<FMulticastScriptDelegate>(InProperty);
+            break;
+        }
+#if ENGINE_MAJOR_VERSION > 4 || (ENGINE_MAJOR_VERSION == 4 && ENGINE_MINOR_VERSION > 22)
     case CPT_MulticastSparseDelegate:
-        return new TMulticastDelegatePropertyDesc<FSparseDelegate>(InProperty);
+        {
+            PropertyDesc = new TMulticastDelegatePropertyDesc<FSparseDelegate>(InProperty);
+            break;
+        }
 #endif
     }
-    return nullptr;
+	
+    if (PropertyDesc)
+    {
+        PropertyDesc->SetPropertyType(Type);
+    }
+    return PropertyDesc;
 }
 
 /**
@@ -1138,7 +1768,7 @@ int32 GetPropertyType(const FProperty *Property)
         {
             Type = CPT_Delegate;
         }
-#if ENGINE_MINOR_VERSION < 23
+#if ENGINE_MAJOR_VERSION <= 4 && ENGINE_MINOR_VERSION < 23
         else if (const FMulticastDelegateProperty *TempMulticastDelegateProperty = CastField<FMulticastDelegateProperty>(Property))
         {
             Type = CPT_MulticastDelegate;

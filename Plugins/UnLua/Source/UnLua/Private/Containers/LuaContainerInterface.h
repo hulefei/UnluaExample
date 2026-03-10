@@ -1,6 +1,6 @@
 // Tencent is pleased to support the open source community by making UnLua available.
 // 
-// Copyright (C) 2019 THL A29 Limited, a Tencent company. All rights reserved.
+// Copyright (C) 2019 Tencent. All rights reserved.
 //
 // Licensed under the MIT License (the "License"); 
 // you may not use this file except in compliance with the License. You may obtain a copy of the License at
@@ -14,36 +14,12 @@
 
 #pragma once
 
-#include "LuaContext.h"
+#include "LuaCore.h"
 
 template <typename LuaContainerType>
 class TLuaContainerInterface
 {
 public:
-    virtual ~TLuaContainerInterface()
-    {
-        while (AllCachedContainer.Num() > 0)
-        {
-            AllCachedContainer.Last()->DetachInterface();
-        }
-    }
-
-    void AddContainer(LuaContainerType *Container)
-    {
-        AllCachedContainer.Add(Container);
-    }
-
-    void RemoveContainer(LuaContainerType *Container)
-    {
-        if (Container && AllCachedContainer.Remove(Container) > 0)
-        {
-            RemoveCachedScriptContainer(*GLuaCxt, Container->GetContainerPtr());
-        }
-    }
-
     virtual TSharedPtr<UnLua::ITypeInterface> GetInnerInterface() const = 0;
     virtual TSharedPtr<UnLua::ITypeInterface> GetExtraInterface() const = 0;
-
-protected:
-    TArray<LuaContainerType*> AllCachedContainer;
 };

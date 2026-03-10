@@ -1,6 +1,6 @@
 // Tencent is pleased to support the open source community by making UnLua available.
 // 
-// Copyright (C) 2019 THL A29 Limited, a Tencent company. All rights reserved.
+// Copyright (C) 2019 Tencent. All rights reserved.
 //
 // Licensed under the MIT License (the "License"); 
 // you may not use this file except in compliance with the License. You may obtain a copy of the License at
@@ -12,6 +12,8 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. 
 // See the License for the specific language governing permissions and limitations under the License.
 
+#include "UnLuaDebugBase.h"
+
 namespace UnLua
 {
 
@@ -22,7 +24,7 @@ namespace UnLua
     template <typename T>
     struct TTypeIntelliSense
     {
-        static FString GetName() { return ANSI_TO_TCHAR(TType<T>::GetName()); }
+        static FString GetName() { return UTF8_TO_TCHAR(TType<T>::GetName()); }
     };
 
     template <typename T> struct TTypeIntelliSense<T*> { static FString GetName() { return TTypeIntelliSense<T>::GetName(); } };
@@ -160,7 +162,9 @@ namespace UnLua
     template <typename T1, typename... T2>
     FORCEINLINE int32 PushNonConstRefParam(lua_State *L, T1 &&V1, T2&&... V2)
     {
-        return PushNonConstRefParam(L, Forward<T1>(V1)) + PushNonConstRefParam(L, Forward<T2>(V2)...);
+        const auto Ret1 = PushNonConstRefParam(L, Forward<T1>(V1));
+        const auto Ret2 = PushNonConstRefParam(L, Forward<T2>(V2)...); 
+        return Ret1 + Ret2;
     }
 
     template <typename... ArgType, uint32... N>
@@ -186,8 +190,13 @@ namespace UnLua
         static int32 Invoke(lua_State *L, const TFunction<RetType(ArgType...)> &Func, TTuple<typename TArgTypeTraits<ArgType>::Type...> &Args, TIndices<N...> ParamIndices)
         {
             RetType RetVal = UnLua::Invoke(Func, Args, typename TZeroBasedIndices<sizeof...(ArgType)>::Type());
+#if UNLUA_LEGACY_RETURN_ORDER
             int32 Num = PushNonConstRefParam<ArgType...>(L, Args, ParamIndices);
+#endif
             UnLua::Push(L, Forward<RetType>(RetVal), true);
+#if !UNLUA_LEGACY_RETURN_ORDER
+            int32 Num = PushNonConstRefParam<ArgType...>(L, Args, ParamIndices);
+#endif
             return Num + 1;
         }
     };
@@ -199,7 +208,7 @@ namespace UnLua
         static int32 Invoke(lua_State *L, const TFunction<RetType(ArgType...)> &Func, TTuple<typename TArgTypeTraits<ArgType>::Type...> &Args, TIndices<N...> ParamIndices)
         {
             int32 Num = 0;
-            typename TRemoveConst<RetType>::Type *RetValPtr = lua_gettop(L) > sizeof...(ArgType) ? UnLua::Get(L, sizeof...(ArgType) + 1, TType<typename TRemoveConst<RetType>::Type*>()) : nullptr;
+            std::remove_cv_t<RetType> *RetValPtr = lua_gettop(L) > sizeof...(ArgType) ? UnLua::Get(L, sizeof...(ArgType) + 1, TType<std::remove_cv_t<RetType>*>()) : nullptr;
             if (RetValPtr)
             {
                 *RetValPtr = UnLua::Invoke(Func, Args, typename TZeroBasedIndices<sizeof...(ArgType)>::Type());
@@ -209,8 +218,13 @@ namespace UnLua
             else
             {
                 RetType RetVal = UnLua::Invoke(Func, Args, typename TZeroBasedIndices<sizeof...(ArgType)>::Type());
+#if UNLUA_LEGACY_RETURN_ORDER
                 Num = PushNonConstRefParam<ArgType...>(L, Args, ParamIndices);
+#endif
                 UnLua::Push(L, Forward<typename std::add_lvalue_reference<RetType>::type>(RetVal), true);
+#if !UNLUA_LEGACY_RETURN_ORDER
+                Num = PushNonConstRefParam<ArgType...>(L, Args, ParamIndices);
+#endif
             }
             return Num + 1;
         }
@@ -289,14 +303,14 @@ namespace UnLua
         {
             Type = GetFieldFromSuperClass(L, lua_upvalueindex(1), 2);
         }
-        if (Type == LUA_TLIGHTUSERDATA)
+        if (Type == LUA_TUSERDATA)
         {
-            IExportedProperty *Property = (IExportedProperty*)lua_touserdata(L, -1);
+            TSharedPtr<IExportedProperty> Property = *(TSharedPtr<IExportedProperty>*)lua_touserdata(L, -1);
             void *ContainerPtr = UnLua::GetPointer(L, 1);
             if (ContainerPtr)
             {
                 lua_pop(L, 1);
-                Property->Read(L, ContainerPtr, false);
+                Property->ReadValue_InContainer(L, ContainerPtr, false);
             }
         }
         return 1;
@@ -310,13 +324,13 @@ namespace UnLua
         {
             Type = GetFieldFromSuperClass(L, lua_upvalueindex(1), 2);
         }
-        if (Type == LUA_TLIGHTUSERDATA)
+        if (Type == LUA_TUSERDATA)
         {
-            IExportedProperty *Property = (IExportedProperty*)lua_touserdata(L, -1);
+            TSharedPtr<IExportedProperty> Property = *(TSharedPtr<IExportedProperty>*)lua_touserdata(L, -1);
             void *ContainerPtr = UnLua::GetPointer(L, 1);
             if (ContainerPtr)
             {
-                Property->Write(L, ContainerPtr, 3);
+                Property->WriteValue_InContainer(L, ContainerPtr, 3);
             }
         }
         lua_pop(L, 1);
@@ -345,22 +359,23 @@ namespace UnLua
     template <typename ClassType, typename... ArgType>
     int32 TConstructor<ClassType, ArgType...>::Invoke(lua_State *L)
     {
-        int32 N = lua_gettop(L) - 1;
-        if (N < sizeof...(ArgType))
+        constexpr int Expected = sizeof...(ArgType);
+        const int Actual = lua_gettop(L) - 1;
+        if (Actual < Expected)
         {
-            UE_LOG(LogUnLua, Warning, TEXT("!!! Invalid arguments! %d arguments expected!"), sizeof...(ArgType));
+            UE_LOG(LogUnLua, Warning, TEXT("Attempted to call constructor of %s with invalid arguments. %d expected but got %d."), *ClassName, Expected, Actual);
             return 0;
         }
 
-        TTuple<typename TArgTypeTraits<ArgType>::Type...> Args = GetArgs<typename TArgTypeTraits<ArgType>::Type...>(L, typename TOneBasedIndices<sizeof...(ArgType)>::Type(), 1);
-        Construct(L, Args, typename TZeroBasedIndices<sizeof...(ArgType)>::Type());
+        TTuple<typename TArgTypeTraits<ArgType>::Type...> Args = GetArgs<typename TArgTypeTraits<ArgType>::Type...>(L, typename TOneBasedIndices<Expected>::Type(), 1);
+        Construct(L, Args, typename TZeroBasedIndices<Expected>::Type());
         return 1;
     }
 
     template <typename ClassType, typename... ArgType>
     template <uint32... N> void TConstructor<ClassType, ArgType...>::Construct(lua_State *L, TTuple<typename TArgTypeTraits<ArgType>::Type...> &Args, TIndices<N...>)
     {
-        void *Userdata = UnLua::NewUserdata(L, sizeof(ClassType), TCHAR_TO_ANSI(*ClassName), alignof(ClassType));
+        void *Userdata = UnLua::NewUserdata(L, sizeof(ClassType), TCHAR_TO_UTF8(*ClassName), alignof(ClassType));
         if (Userdata)
         {
             new(Userdata) ClassType(Args.template Get<N>()...);
@@ -380,7 +395,7 @@ namespace UnLua
     void TSmartPtrConstructor<SmartPtrType, ClassType, ArgType...>::Register(lua_State *L)
     {
         // make sure the meta table is on the top of the stack
-        lua_pushstring(L, TCHAR_TO_ANSI(*FuncName));
+        lua_pushstring(L, TCHAR_TO_UTF8(*FuncName));
         lua_pushlightuserdata(L, this);
         lua_pushcclosure(L, InvokeFunction, 1);
         lua_rawset(L, -3);
@@ -421,15 +436,16 @@ namespace UnLua
     template <typename SmartPtrType, typename ClassType, typename... ArgType>
     int32 TSmartPtrConstructor<SmartPtrType, ClassType, ArgType...>::Invoke(lua_State *L)
     {
-        int32 N = lua_gettop(L);
-        if (N < sizeof...(ArgType))
+        constexpr int Expected = sizeof...(ArgType);
+        const int Actual = lua_gettop(L); 
+        if (Actual < Expected)
         {
-            UE_LOG(LogUnLua, Warning, TEXT("!!! Invalid arguments! %d arguments expected!"), sizeof...(ArgType));
+            UE_LOG(LogUnLua, Warning, TEXT("Attempted to call constructor of %s with invalid arguments. %d expected but got %d."), *TType<ClassType>::GetName(), Expected, Actual);
             return 0;
         }
 
-        TTuple<typename TArgTypeTraits<ArgType>::Type...> Args = GetArgs<typename TArgTypeTraits<ArgType>::Type...>(L, typename TOneBasedIndices<sizeof...(ArgType)>::Type());
-        Construct(L, Args, typename TZeroBasedIndices<sizeof...(ArgType)>::Type());
+        TTuple<typename TArgTypeTraits<ArgType>::Type...> Args = GetArgs<typename TArgTypeTraits<ArgType>::Type...>(L, typename TOneBasedIndices<Expected>::Type());
+        Construct(L, Args, typename TZeroBasedIndices<Expected>::Type());
         return 1;
     }
 
@@ -498,19 +514,21 @@ namespace UnLua
     {
         lua_pushlightuserdata(L, this);
         lua_pushcclosure(L, InvokeFunction, 1);
-        lua_setglobal(L, TCHAR_TO_ANSI(*Name));
+        lua_setglobal(L, TCHAR_TO_UTF8(*Name));
     }
 
     template <typename RetType, typename... ArgType>
     int32 TExportedFunction<RetType, ArgType...>::Invoke(lua_State *L)
     {
-        if (lua_gettop(L) < sizeof...(ArgType))
+        constexpr int Expected = sizeof...(ArgType);
+        const int Actual = lua_gettop(L); 
+        if (Actual < Expected)
         {
-            UE_LOG(LogUnLua, Warning, TEXT("!!! Invalid arguments! %d arguments expected!"), sizeof...(ArgType));
+            UE_LOG(LogUnLua, Warning, TEXT("Attempted to call %s with invalid arguments. %d expected but got %d."), *Name, Expected, Actual);
             return 0;
         }
-        TTuple<typename TArgTypeTraits<ArgType>::Type...> Args = GetArgs<typename TArgTypeTraits<ArgType>::Type...>(L, typename TOneBasedIndices<sizeof...(ArgType)>::Type());
-        return TInvokingHelper<RetType>::Invoke(L, Func, Args, typename TZeroBasedIndices<sizeof...(ArgType)>::Type());
+        TTuple<typename TArgTypeTraits<ArgType>::Type...> Args = GetArgs<typename TArgTypeTraits<ArgType>::Type...>(L, typename TOneBasedIndices<Expected>::Type());
+        return TInvokingHelper<RetType>::Invoke(L, Func, Args, typename TZeroBasedIndices<Expected>::Type());
     }
 
 #if WITH_EDITOR
@@ -532,24 +550,20 @@ namespace UnLua
     template <typename ClassType, typename RetType, typename... ArgType>
     TExportedMemberFunction<ClassType, RetType, ArgType...>::TExportedMemberFunction(const FString &InName, RetType(ClassType::*InFunc)(ArgType...), const FString &InClassName)
         : Name(InName), Func([InFunc](ClassType *Obj, ArgType&&... Args) -> RetType { return (Obj->*InFunc)(Forward<ArgType>(Args)...); })
-#if WITH_EDITOR
         , ClassName(InClassName)
-#endif
     {}
 
     template <typename ClassType, typename RetType, typename... ArgType>
     TExportedMemberFunction<ClassType, RetType, ArgType...>::TExportedMemberFunction(const FString &InName, RetType(ClassType::*InFunc)(ArgType...) const, const FString &InClassName)
         : Name(InName), Func([InFunc](ClassType *Obj, ArgType&&... Args) -> RetType { return (Obj->*InFunc)(Forward<ArgType>(Args)...); })
-#if WITH_EDITOR
         , ClassName(InClassName)
-#endif
     {}
 
     template <typename ClassType, typename RetType, typename... ArgType>
     void TExportedMemberFunction<ClassType, RetType, ArgType...>::Register(lua_State *L)
     {
         // make sure the meta table is on the top of the stack
-        lua_pushstring(L, TCHAR_TO_ANSI(*Name));
+        lua_pushstring(L, TCHAR_TO_UTF8(*Name));
         lua_pushlightuserdata(L, this);
         lua_pushcclosure(L, InvokeFunction, 1);
         lua_rawset(L, -3);
@@ -558,13 +572,19 @@ namespace UnLua
     template <typename ClassType, typename RetType, typename... ArgType>
     int32 TExportedMemberFunction<ClassType, RetType, ArgType...>::Invoke(lua_State *L)
     {
-        const uint32 N = sizeof...(ArgType)+1;
-        if (lua_gettop(L) < N)
+        constexpr int Expected = sizeof...(ArgType) + 1;
+        const int Actual = lua_gettop(L); 
+        if (Actual < Expected)
         {
-            UE_LOG(LogUnLua, Warning, TEXT("!!! Invalid arguments! %d arguments expected!"), N);
+            UE_LOG(LogUnLua, Warning, TEXT("Attempted to call %s::%s with invalid arguments. %d expected but got %d."), *ClassName, *Name, Expected, Actual);
             return 0;
         }
-        TTuple<ClassType*, typename TArgTypeTraits<ArgType>::Type...> Args = GetArgs<ClassType*, typename TArgTypeTraits<ArgType>::Type...>(L, typename TOneBasedIndices<N>::Type());
+        TTuple<ClassType*, typename TArgTypeTraits<ArgType>::Type...> Args = GetArgs<ClassType*, typename TArgTypeTraits<ArgType>::Type...>(L, typename TOneBasedIndices<Expected>::Type());
+        if (Args.template Get<0>() == nullptr)
+        {
+            UE_LOG(LogUnLua, Error, TEXT("Attempted to call %s::%s with nullptr of 'this'."), *ClassName, *Name);
+            return 0;
+        }
         return TInvokingHelper<RetType>::Invoke(L, Func, Args, typename TOneBasedIndices<sizeof...(ArgType)>::Type());
     }
 
@@ -572,8 +592,6 @@ namespace UnLua
     template <typename ClassType, typename RetType, typename... ArgType>
     void TExportedMemberFunction<ClassType, RetType, ArgType...>::GenerateIntelliSense(FString &Buffer) const
     {
-        Buffer += FString::Printf(TEXT("\r\n\r\n"));
-
         // arguments
         FString ArgList;
         GenerateArgsIntelliSense<RetType, ArgType...>(Buffer, ArgList);
@@ -589,16 +607,14 @@ namespace UnLua
     template <typename RetType, typename... ArgType>
     TExportedStaticMemberFunction<RetType, ArgType...>::TExportedStaticMemberFunction(const FString &InName, RetType(*InFunc)(ArgType...), const FString &InClassName)
         : Super(InName, InFunc)
-#if WITH_EDITOR
         , ClassName(InClassName)
-#endif
     {}
 
     template <typename RetType, typename... ArgType>
     void TExportedStaticMemberFunction<RetType, ArgType...>::Register(lua_State *L)
     {
         // make sure the meta table is on the top of the stack
-        lua_pushstring(L, TCHAR_TO_ANSI(*Super::Name));
+        lua_pushstring(L, TCHAR_TO_UTF8(*Super::Name));
         lua_pushlightuserdata(L, this);
         lua_pushcclosure(L, InvokeFunction, 1);
         lua_rawset(L, -3);
@@ -628,21 +644,53 @@ namespace UnLua
     {}
 
     template <typename T>
-    void TExportedProperty<T>::Read(lua_State *L, const void *ContainerPtr, bool bCreateCopy) const
+    void TExportedProperty<T>::ReadValue_InContainer(lua_State *L, const void *ContainerPtr, bool bCreateCopy) const
     {
         T &V = *((T*)((uint8*)ContainerPtr + Offset));
         UnLua::Push(L, V, bCreateCopy || (TIsClass<T>::Value && (Offset == 0)));
     }
 
     template <typename T>
-    void TExportedProperty<T>::Write(lua_State *L, void *ContainerPtr, int32 IndexInStack) const
+    void TExportedProperty<T>::ReadValue(lua_State *L, const void *ValuePtr, bool bCreateCopy) const
+    {
+        T &V = *((T*)((uint8*)ValuePtr));
+        UnLua::Push(L, V, bCreateCopy || (TIsClass<T>::Value && (Offset == 0)));
+    }
+    
+    template <typename T>
+    bool TExportedProperty<T>::WriteValue_InContainer(lua_State *L, void *ContainerPtr, int32 IndexInStack, bool bCreateCopy) const
     {
         *((T*)((uint8*)ContainerPtr + Offset)) = UnLua::Get(L, IndexInStack, TType<typename TArgTypeTraits<T>::Type>());
+        return false;
+    }
+
+    template <typename T>
+    bool TExportedProperty<T>::WriteValue(lua_State *L, void *ValuePtr, int32 IndexInStack, bool bCreateCopy) const
+    {
+        *((T*)((uint8*)ValuePtr)) = UnLua::Get(L, IndexInStack, TType<typename TArgTypeTraits<T>::Type>());
+        return false;
     }
 
 #if WITH_EDITOR
     template <typename T>
     void TExportedProperty<T>::GenerateIntelliSense(FString &Buffer) const
+    {
+        FString TypeName = TTypeIntelliSense<typename TDecay<T>::Type>::GetName();
+        Buffer += FString::Printf(TEXT("---@field %s %s %s \r\n"), TEXT("public"), *Name, *TypeName);
+    }
+#endif
+
+    /**
+     * Exported static property
+     */
+    template <typename T>
+    TExportedStaticProperty<T>::TExportedStaticProperty(const FString &InName, T* Value)
+        : FExportedProperty(InName, 0), Value(Value)
+    {}
+
+#if WITH_EDITOR
+    template <typename T>
+    void TExportedStaticProperty<T>::GenerateIntelliSense(FString &Buffer) const
     {
         FString TypeName = TTypeIntelliSense<typename TDecay<T>::Type>::GetName();
         Buffer += FString::Printf(TEXT("---@field %s %s %s \r\n"), TEXT("public"), *Name, *TypeName);
@@ -655,7 +703,7 @@ namespace UnLua
     {}
 
     template <typename T>
-    void TExportedArrayProperty<T>::Read(lua_State *L, const void *ContainerPtr, bool bCreateCopy) const
+    void TExportedArrayProperty<T>::ReadValue_InContainer(lua_State *L, const void *ContainerPtr, bool bCreateCopy) const
     {
         lua_newtable(L);
         T *V = (T*)((uint8*)ContainerPtr + Offset);
@@ -673,7 +721,7 @@ namespace UnLua
     }
 
     template <typename T>
-    void TExportedArrayProperty<T>::Write(lua_State *L, void *ContainerPtr, int32 IndexInStack) const
+    bool TExportedArrayProperty<T>::WriteValue_InContainer(lua_State *L, void *ContainerPtr, int32 IndexInStack, bool bCreateCopy) const
     {
         if (IndexInStack < 0 && IndexInStack > LUA_REGISTRYINDEX)
         {
@@ -687,6 +735,7 @@ namespace UnLua
             V[i] = UnLua::Get(L, -1, TType<typename TArgTypeTraits<T>::Type>());
         }
         lua_pop(L, ArrayDim);
+        return false;
     }
 
 #if WITH_EDITOR
@@ -732,32 +781,15 @@ namespace UnLua
      */
     template <bool bIsReflected>
     TExportedClassBase<bIsReflected>::TExportedClassBase(const char *InName, const char *InSuperClassName)
-        : Name(InName), ClassFName(InName), SuperClassName(InSuperClassName)
+        : Name(InName), SuperClassName(InSuperClassName)
     {}
-
-    template <bool bIsReflected>
-    TExportedClassBase<bIsReflected>::~TExportedClassBase()
-    {
-        for (IExportedProperty *Property : Properties)
-        {
-            delete Property;
-        }
-        for (IExportedFunction *MemberFunc : Functions)
-        {
-            delete MemberFunc;
-        }
-        for (IExportedFunction *Func : GlueFunctions)
-        {
-            delete Func;
-        }
-    }
 
     template <bool bIsReflected>
     void TExportedClassBase<bIsReflected>::Register(lua_State *L)
     {
         // make sure the meta table is on the top of the stack if 'bIsReflected' is true
 
-        TStringConversion<TStringConvert<TCHAR, ANSICHAR>> ClassName(*Name);
+        FTCHARToUTF8 ClassName(*Name);
         if (!bIsReflected)
         {
             int32 Type = luaL_getmetatable(L, ClassName.Get());
@@ -768,7 +800,7 @@ namespace UnLua
             }
             else
             {
-                if (SuperClassName != NAME_None)
+                if (!SuperClassName.IsEmpty())
                 {
                     IExportedClass *SuperClass = UnLua::FindExportedClass(SuperClassName);
                     if (SuperClass)
@@ -777,23 +809,23 @@ namespace UnLua
                     }
                     else
                     {
-                        SuperClassName = NAME_None;
+                        SuperClassName = "";
                     }
                 }
 
                 luaL_newmetatable(L, ClassName.Get());
 
-                if (SuperClassName != NAME_None)
+                if (!SuperClassName.IsEmpty())
                 {
                     lua_pushstring(L, "Super");
-                    Type = luaL_getmetatable(L, TCHAR_TO_ANSI(*SuperClassName.ToString()));
+                    Type = luaL_getmetatable(L, TCHAR_TO_UTF8(*SuperClassName));
                     check(Type == LUA_TTABLE);
                     lua_rawset(L, -3);
                 }
 
                 lua_pushstring(L, "__index");
                 lua_pushvalue(L, -2);
-                if (Properties.Num() > 0 || SuperClassName != NAME_None)
+                if (Properties.Num() > 0 || !SuperClassName.IsEmpty())
                 {
                     lua_pushcclosure(L, UnLua::Index, 1);
                 }
@@ -801,7 +833,7 @@ namespace UnLua
 
                 lua_pushstring(L, "__newindex");
                 lua_pushvalue(L, -2);
-                if (Properties.Num() > 0 || SuperClassName != NAME_None)
+                if (Properties.Num() > 0 || !SuperClassName.IsEmpty())
                 {
                     lua_pushcclosure(L, UnLua::NewIndex, 1);
                 }
@@ -812,32 +844,22 @@ namespace UnLua
             }
         }
 
-        for (IExportedProperty *Property : Properties)
-        {
+        for (const auto& Property : Properties)
             Property->Register(L);
-        }
 
-        for (IExportedFunction *MemberFunc : Functions)
-        {
+        for (const auto& MemberFunc : Functions)
             MemberFunc->Register(L);
-        }
 
-        for (IExportedFunction *Func : GlueFunctions)
-        {
+        for (const auto& Func : GlueFunctions)
             Func->Register(L);
-        }
 
         if (!bIsReflected)
         {
-#if WITH_UE4_NAMESPACE
-            lua_getglobal(L, "UE4");
+            lua_getglobal(L, "UE");
             lua_pushstring(L, ClassName.Get());
             lua_pushvalue(L, -3);
             lua_rawset(L, -3);
             lua_pop(L, 2);
-#else
-            lua_setglobal(L, ClassName.Get());
-#endif
         }
     }
 
@@ -848,7 +870,7 @@ namespace UnLua
         {
             while (InLib->name && InLib->func)
             {
-                GlueFunctions.Add(new FGlueFunction(ANSI_TO_TCHAR(InLib->name), InLib->func));
+                GlueFunctions.Add(new FGlueFunction(UTF8_TO_TCHAR(InLib->name), InLib->func));
                 ++InLib;
             }
         }
@@ -865,16 +887,19 @@ namespace UnLua
     void TExportedClassBase<bIsReflected>::GenerateIntelliSenseInternal(FString &Buffer, FFalse NotReflected) const
     {
         // class name
-        Buffer = FString::Printf(TEXT("---@class %s\r\n"), *Name);
+        Buffer = FString::Printf(TEXT("---@class %s"), *Name);
+        if (!SuperClassName.IsEmpty())
+            Buffer += TEXT(": ") + SuperClassName;
+        Buffer += TEXT("\r\n");
 
         // fields
-        for (IExportedProperty *Property : Properties)
+        for (const auto& Property : Properties)
         {
             Property->GenerateIntelliSense(Buffer);
         }
 
         // definition
-        Buffer += FString::Printf(TEXT("local %s = {}\r\n"), *Name);
+        Buffer += TEXT("local M = {}\r\n");
 
         // functions
         for (IExportedFunction *Function : Functions)
@@ -883,7 +908,7 @@ namespace UnLua
         }
 
         // return
-        Buffer += FString::Printf(TEXT("\r\n\r\nreturn %s\r\n"), *Name);
+        Buffer += TEXT("\r\n\r\nreturn M\r\n");
     }
 
     template <bool bIsReflected>
@@ -891,10 +916,10 @@ namespace UnLua
     {
         // class name
         Buffer = FString::Printf(TEXT("---@type %s\r\n"), *Name);
-        Buffer += FString::Printf(TEXT("local %s = {}\r\n"), *Name);
+        Buffer += TEXT("local M = {}\r\n");
 
         // fields
-        for (IExportedProperty *Property : Properties)
+        for (const auto& Property : Properties)
         {
             FString Field;
             TArray<FString> OutArray;
@@ -914,7 +939,7 @@ namespace UnLua
         }
 
         // return
-        Buffer += FString::Printf(TEXT("\r\n\r\nreturn %s\r\n"), *Name);
+        Buffer += TEXT("\r\n\r\nreturn M\r\n");
     }
 #endif
 
@@ -936,7 +961,7 @@ namespace UnLua
         {
             if (uint8 Mask = Buffer[Offset])
             {
-                FExportedClassBase::Properties.Add(new FExportedBitFieldBoolProperty(InName, Offset, Mask));
+                FExportedClassBase::Properties.Add(MakeShared<FExportedBitFieldBoolProperty>(InName, Offset, Mask));
                 return true;
             }
         }
@@ -947,16 +972,22 @@ namespace UnLua
     template <typename T> void TExportedClass<bIsReflected, ClassType, CtorArgType...>::AddProperty(const FString &InName, T ClassType::*Property)
     {
         TPropertyOffset<ClassType, T> PropertyOffset(Property);
-        FExportedClassBase::Properties.Add(new TExportedProperty<T>(InName, PropertyOffset.Offset));
+        FExportedClassBase::Properties.Add(MakeShared<TExportedProperty<T>>(InName, PropertyOffset.Offset));
     }
 
     template <bool bIsReflected, typename ClassType, typename... CtorArgType>
     template <typename T, int32 N> void TExportedClass<bIsReflected, ClassType, CtorArgType...>::AddProperty(const FString &InName, T (ClassType::*Property)[N])
     {
         TArrayPropertyOffset<ClassType, T, N> PropertyOffset(Property);
-        FExportedClassBase::Properties.Add(new TExportedArrayProperty<T>(InName, PropertyOffset.Offset, N));
+        FExportedClassBase::Properties.Add(MakeShared<TExportedArrayProperty<T>>(InName, PropertyOffset.Offset, N));
     }
 
+    template <bool bIsReflected, typename ClassType, typename... CtorArgType>
+    template <typename T> void TExportedClass<bIsReflected, ClassType, CtorArgType...>::AddStaticProperty(const FString &InName, T *Property)
+    {
+        FExportedClassBase::Properties.Add(MakeShared<TExportedStaticProperty<T>>(InName, Property));
+    }
+    
     template <bool bIsReflected, typename ClassType, typename... CtorArgType>
     template <typename RetType, typename... ArgType> void TExportedClass<bIsReflected, ClassType, CtorArgType...>::AddFunction(const FString &InName, RetType(ClassType::*InFunc)(ArgType...))
     {

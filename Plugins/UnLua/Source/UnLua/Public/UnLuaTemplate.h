@@ -1,6 +1,6 @@
 // Tencent is pleased to support the open source community by making UnLua available.
 // 
-// Copyright (C) 2019 THL A29 Limited, a Tencent company. All rights reserved.
+// Copyright (C) 2019 Tencent. All rights reserved.
 //
 // Licensed under the MIT License (the "License"); 
 // you may not use this file except in compliance with the License. You may obtain a copy of the License at
@@ -15,6 +15,7 @@
 #pragma once
 
 #include "CoreUObject.h"
+#include "Misc/EngineVersionComparison.h"
 #include <type_traits>
 
 namespace UnLua
@@ -38,7 +39,17 @@ namespace UnLua
         template<class T1, class T2>
         static int32 Identical(...);
     };
-    template<typename T1, typename T2 = T1> struct THasEqualityOperator { enum { Value = TIsSame<decltype(FHasEqualityOperatorImpl::Identical<T1, T2>(nullptr)), bool>::Value }; };
+    template<typename T1, typename T2 = T1> struct THasEqualityOperator
+    {
+        enum
+        {
+#if UE_VERSION_OLDER_THAN(5, 2, 0)
+            Value = TIsSame<decltype(FHasEqualityOperatorImpl::Identical<T1, T2>(nullptr)), bool>::Value
+#else
+            Value = std::is_same_v<decltype(FHasEqualityOperatorImpl::Identical<T1, T2>(nullptr)), bool>
+#endif
+        };
+    };
 
 
     /**
@@ -80,7 +91,7 @@ namespace UnLua
     template <typename T> struct TArgTypeTraits
     {
         typedef typename TDecay<T>::Type RT;
-        typedef typename TChooseClass<TIsPrimitiveTypeOrPointer<RT>::Value, RT, typename std::add_lvalue_reference<T>::type>::Result Type;
+        typedef typename TChooseClass<TIsPrimitiveTypeOrPointer<RT>::Value, RT, typename std::remove_cv<T>::type>::Result Type;
     };
     
     
@@ -265,7 +276,7 @@ namespace UnLua
         static const char* GetName()
         {
             UScriptStruct *ScriptStruct = TScriptStructTraits<T>::Get();
-            static TStringConversion<TStringConvert<TCHAR, ANSICHAR>> Name(*FString::Printf(TEXT("F%s"), *ScriptStruct->GetName()));
+            static FTCHARToUTF8 Name(*FString::Printf(TEXT("F%s"), *ScriptStruct->GetName()));
             return Name.Get();
         }
     };
@@ -276,7 +287,7 @@ namespace UnLua
         static const char* GetName()
         {
             UClass *Class = T::StaticClass();
-            static TStringConversion<TStringConvert<TCHAR, ANSICHAR>> Name(*FString::Printf(TEXT("%s%s"), Class->GetPrefixCPP(), *Class->GetName()));
+            static FTCHARToUTF8 Name(*FString::Printf(TEXT("%s%s"), Class->GetPrefixCPP(), *Class->GetName()));
             return Name.Get();
         }
     };
@@ -326,7 +337,9 @@ DEFINE_TYPE(double)
 DEFINE_TYPE(bool)
 DEFINE_TYPE(FString)
 DEFINE_TYPE(FName)
+#if !UNLUA_ENABLE_FTEXT
 DEFINE_TYPE(FText)
+#endif
 DEFINE_SMART_POINTER(TSharedPtr)
 DEFINE_SMART_POINTER(TSharedRef)
 DEFINE_SMART_POINTER(TWeakPtr)

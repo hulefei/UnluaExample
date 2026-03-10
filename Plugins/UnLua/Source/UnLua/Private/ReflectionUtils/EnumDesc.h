@@ -1,6 +1,6 @@
 // Tencent is pleased to support the open source community by making UnLua available.
 // 
-// Copyright (C) 2019 THL A29 Limited, a Tencent company. All rights reserved.
+// Copyright (C) 2019 Tencent. All rights reserved.
 //
 // Licensed under the MIT License (the "License"); 
 // you may not use this file except in compliance with the License. You may obtain a copy of the License at
@@ -14,91 +14,59 @@
 
 #pragma once
 
+#include "UnLuaBase.h"
 #include "CoreUObject.h"
 #include "Engine/UserDefinedEnum.h"
+#include "HAL/Platform.h"
 
 /**
  * Enum descriptor
  */
 class FEnumDesc
 {
-    enum class EType
-    {
-        Enum,
-        UserDefinedEnum,
-    };
-
 public:
-    explicit FEnumDesc(UEnum *InEnum)
-        : Enum(InEnum), RefCount(0), Type(EType::Enum)
-    {
-        if (Enum)
-        {
-            EnumName = Enum->GetName();
-            UUserDefinedEnum *UDEnum = Cast<UUserDefinedEnum>(Enum);
-            Type = UDEnum ? EType::UserDefinedEnum : EType::Enum;
-        }
-    }
+    explicit FEnumDesc(UEnum* InEnum);
 
-    ~FEnumDesc() {}
-
-    bool Release()
-    {
-        --RefCount;
-        if (!RefCount)
-        {
-            delete this;
-            return true;
-        }
-        return false;
-    }
-
-    FORCEINLINE bool IsValid() const { return Enum != nullptr; }
+    FORCEINLINE bool IsValid() const { return Enum.IsValid(); }
 
     FORCEINLINE const FString& GetName() const { return EnumName; }
 
-    template <typename CharType>
-    FORCEINLINE int64 GetValue(const CharType *EntryName) const
+    FORCEINLINE int64 GetValue(const FName EntryName)
     {
-        static int64 (*Func[2])(UEnum*, FName) = { FEnumDesc::GetEnumValue, FEnumDesc::GetUserDefinedEnumValue };
-        return (Func[(int32)Type])(Enum, FName(EntryName));
-    }
+        Load();
 
-    FORCEINLINE UEnum* GetEnum() const { return Enum; }
+        if (!IsValid())
+        {
+            UE_LOG(LogUnLua, Warning, TEXT("%s:Invalid enum[%s] descriptor"), ANSI_TO_TCHAR(__FUNCTION__), *EnumName);
+            return INDEX_NONE;
+        }
 
-    FORCEINLINE int32 GetRefCount() const { return RefCount; }
+        if (!bUserDefined)
+            return Enum->GetValueByName(EntryName);
 
-    FORCEINLINE void AddRef() { ++RefCount; }
-
-    static int64 GetEnumValue(UEnum *Enum, FName EntryName)
-    {
-        check(Enum);
-        return Enum->GetValueByName(EntryName);
-    }
-
-    static int64 GetUserDefinedEnumValue(UEnum *Enum, FName EntryName)
-    {
-        check(Enum);
-        int32 NumEntries = Enum->NumEnums();
-        for (int32 i = 0; i < NumEntries; ++i)
+        for (auto i = 0; i < Enum->NumEnums(); ++i)
         {
             FName DisplayName(*Enum->GetDisplayNameTextByIndex(i).ToString());
             if (DisplayName == EntryName)
-            {
                 return Enum->GetValueByIndex(i);
-            }
         }
+
         return INDEX_NONE;
     }
 
-private:
-    union
+    FORCEINLINE UEnum* GetEnum()
     {
-        UEnum *Enum;
-        UUserDefinedEnum *UserDefinedEnum;
-    };
+        Load();
+        return Enum.Get();
+    }
+
+    void Load();
+
+    void UnLoad();
+
+private:
+    TWeakObjectPtr<UEnum> Enum;
 
     FString EnumName;
-    int32 RefCount;
-    EType Type;
+    bool bUserDefined;
 };

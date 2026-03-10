@@ -1,6 +1,6 @@
 // Tencent is pleased to support the open source community by making UnLua available.
 // 
-// Copyright (C) 2019 THL A29 Limited, a Tencent company. All rights reserved.
+// Copyright (C) 2019 Tencent. All rights reserved.
 //
 // Licensed under the MIT License (the "License"); 
 // you may not use this file except in compliance with the License. You may obtain a copy of the License at
@@ -27,46 +27,36 @@ public:
 
     FLuaSet(const FScriptSet *InScriptSet, TSharedPtr<UnLua::ITypeInterface> InElementInterface, FScriptSetFlag Flag = OwnedByOther)
         : Set((FScriptSet*)InScriptSet), SetLayout(FScriptSet::GetScriptLayout(InElementInterface->GetSize(), InElementInterface->GetAlignment()))
-        , ElementInterface(InElementInterface), Interface(nullptr), ElementCache(nullptr), ScriptSetFlag(Flag)
+        , ElementInterface(InElementInterface), ElementCache(nullptr), ScriptSetFlag(Flag)
     {
         // allocate cache for a single element
         ElementCache = FMemory::Malloc(ElementInterface->GetSize(), ElementInterface->GetAlignment());
+        UNLUA_STAT_MEMORY_ALLOC(ElementCache, ContainerElementCache);
     }
 
-    FLuaSet(const FScriptSet *InScriptSet, TLuaContainerInterface<FLuaSet> *InSetInterface, FScriptSetFlag Flag = OwnedByOther)
-        : Set((FScriptSet*)InScriptSet), Interface(InSetInterface), ElementCache(nullptr), ScriptSetFlag(Flag)
+    FLuaSet(const FScriptSet *InScriptSet, TLuaContainerInterface<FLuaSet> *Interface, FScriptSetFlag Flag = OwnedByOther)
+        : Set((FScriptSet*)InScriptSet), ElementCache(nullptr), ScriptSetFlag(Flag)
     {
-        if (Interface)
-        {
-            ElementInterface = Interface->GetInnerInterface();
-            SetLayout = FScriptSet::GetScriptLayout(ElementInterface->GetSize(), ElementInterface->GetAlignment());
+        ElementInterface = Interface->GetInnerInterface();
+        SetLayout = FScriptSet::GetScriptLayout(ElementInterface->GetSize(), ElementInterface->GetAlignment());
 
-            // allocate cache for a single element
-            ElementCache = FMemory::Malloc(ElementInterface->GetSize(), ElementInterface->GetAlignment());
-        }
+        // allocate cache for a single element
+        ElementCache = FMemory::Malloc(ElementInterface->GetSize(), ElementInterface->GetAlignment());
+        UNLUA_STAT_MEMORY_ALLOC(ElementCache, ContainerElementCache);
     }
 
     ~FLuaSet()
     {
-        DetachInterface();
-
         if (ScriptSetFlag == OwnedBySelf)
         {
+            Clear();
             delete Set;
         }
+        UNLUA_STAT_MEMORY_FREE(ElementCache, ContainerElementCache);
         FMemory::Free(ElementCache);
     }
 
-    void DetachInterface()
-    {
-        if (Interface)
-        {
-            Interface->RemoveContainer(this);
-            Interface = nullptr;
-        }
-    }
-
-    FORCEINLINE void* GetContainerPtr() const { return Set; }
+    FORCEINLINE FScriptSet* GetContainerPtr() const { return Set; }
 
     /**
      * Get the length of the set
@@ -208,7 +198,7 @@ public:
      */
     FORCEINLINE void Rehash()
     {
-        Set->Rehash(SetLayout, [=](const void* Src) { return ElementInterface->GetValueTypeHash(Src); });
+        Set->Rehash(SetLayout, [this](const void* Src) { return ElementInterface->GetValueTypeHash(Src); });
     }
 
     /**

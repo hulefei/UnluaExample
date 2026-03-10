@@ -1,6 +1,6 @@
 // Tencent is pleased to support the open source community by making UnLua available.
 // 
-// Copyright (C) 2019 THL A29 Limited, a Tencent company. All rights reserved.
+// Copyright (C) 2019 Tencent. All rights reserved.
 //
 // Licensed under the MIT License (the "License"); 
 // you may not use this file except in compliance with the License. You may obtain a copy of the License at
@@ -15,12 +15,34 @@
 #pragma once
 
 #include "LuaArray.h"
-#include "ReflectionUtils/PropertyCreator.h"
 #include "Runtime/Launch/Resources/Version.h"
 
 class FLuaMap
 {
 public:
+    struct FLuaMapEnumerator
+    {
+        FLuaMapEnumerator(FLuaMap* InLuaMap, const int32 InIndex): LuaMap(InLuaMap), Index(InIndex)
+        {
+        }
+
+        static int gc(lua_State* L)
+        {
+            if (FLuaMapEnumerator** Enumerator = (FLuaMapEnumerator**)lua_touserdata(L, 1))
+            {
+                (*Enumerator)->LuaMap = nullptr;
+
+                delete *Enumerator;
+            }
+
+            return 0;
+        }
+
+        FLuaMap* LuaMap;
+
+        int32 Index = 0;
+    };
+    
     enum FScriptMapFlag
     {
         OwnedByOther,   // 'Map' is owned by others
@@ -36,6 +58,7 @@ public:
         StructBuilder.AddMember(InValueInterface->GetSize(), InValueInterface->GetAlignment());
         // allocate cache for a key-value pair with alignment
         ElementCache = FMemory::Malloc(StructBuilder.GetSize(), StructBuilder.GetAlignment());
+        UNLUA_STAT_MEMORY_ALLOC(ElementCache, ContainerElementCache);
     }
 
     FLuaMap(const FScriptMap *InScriptMap, TLuaContainerInterface<FLuaMap> *InMapInterface, FScriptMapFlag Flag = OwnedByOther)
@@ -52,30 +75,22 @@ public:
             StructBuilder.AddMember(ValueInterface->GetSize(), ValueInterface->GetAlignment());
             // allocate cache for a key-value pair with alignment
             ElementCache = FMemory::Malloc(StructBuilder.GetSize(), StructBuilder.GetAlignment());
+            UNLUA_STAT_MEMORY_ALLOC(ElementCache, ContainerElementCache);
         }
     }
 
     ~FLuaMap()
     {
-        DetachInterface();
-
         if (ScriptMapFlag == OwnedBySelf)
         {
+            Clear();
             delete Map;
         }
+        UNLUA_STAT_MEMORY_FREE(ElementCache, ContainerElementCache);
         FMemory::Free(ElementCache);
     }
 
-    void DetachInterface()
-    {
-        if (Interface)
-        {
-            Interface->RemoveContainer(this);
-            Interface = nullptr;
-        }
-    }
-
-    FORCEINLINE void* GetContainerPtr() const { return Map; }
+    FORCEINLINE FScriptMap* GetContainerPtr() const { return Map; }
 
     /**
      * Get the length of the map
@@ -86,6 +101,17 @@ public:
     {
         //return MapHelper.Num();
         return Map->Num();
+    }
+
+    /**
+     * Get the max index of the map
+     *
+     * @return - the max index of the array
+     */
+    FORCEINLINE int32 GetMaxIndex() const
+    {
+        //return MapHelper.GetMaxIndex();
+        return Map->GetMaxIndex();
     }
 
     /**
@@ -266,7 +292,7 @@ public:
      */
     FORCEINLINE void Rehash()
     {
-        Map->Rehash(MapLayout, [=](const void* Src) { return KeyInterface->GetValueTypeHash(Src); });
+        Map->Rehash(MapLayout, [this](const void* Src) { return KeyInterface->GetValueTypeHash(Src); });
     }
 
     /**
@@ -288,7 +314,7 @@ public:
                 if (IsValidIndex(++i))
                 {
                     int32 KeyOffset = 0;
-#if ENGINE_MINOR_VERSION < 22
+#if ENGINE_MAJOR_VERSION <= 4 && ENGINE_MINOR_VERSION < 22
                     KeyOffset = MapLayout.KeyOffset;
 #endif
                     LuaArray->Add((uint8*)Map->GetData(i, MapLayout) + KeyOffset);
@@ -312,7 +338,7 @@ public:
         {
             FScriptArray *ScriptArray = new FScriptArray;
             //ArrayProperty->InitializeValue(ScriptArray);        // do nothing...
-            FLuaArray *LuaArray = new(OutArray) FLuaArray(ScriptArray, GPropertyCreator.CreateProperty(ValueInterface->GetUProperty()), FLuaArray::OwnedBySelf);
+            FLuaArray *LuaArray = new(OutArray) FLuaArray(ScriptArray, ValueInterface, FLuaArray::OwnedBySelf);
             int32 i = -1, Size = Map->Num();
             while (Size > 0)
             {
@@ -325,6 +351,11 @@ public:
             return LuaArray;
         }
         return nullptr;
+    }
+
+    FORCEINLINE bool IsValidIndex(int32 Index) const
+    {
+        return Map->IsValidIndex(Index);
     }
 
     FScriptMap *Map;
@@ -402,10 +433,5 @@ private:
         void *ValueDest = Dest + MapLayout.ValueOffset;
         KeyInterface->Initialize(Dest);
         ValueInterface->Initialize(ValueDest);
-    }
-
-    FORCEINLINE bool IsValidIndex(int32 Index) const
-    {
-        return Map->IsValidIndex(Index);
     }
 };
